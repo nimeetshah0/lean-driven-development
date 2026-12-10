@@ -1,0 +1,13 @@
+{
+  "name": "lean-driven-development",
+  "version": "0.1.0",
+  "description": "Spec-first Lean 4 verification, kernel auditing, and cross-language conformance for TypeScript and Elixir business logic.",
+  "author": {
+    "name": "Nimeet Shah",
+    "url": "https://github.com/nimeetshah0"
+  },
+  "homepage": "https://github.com/nimeetshah0/lean-driven-development",
+  "repository": "https://github.com/nimeetshah0/lean-driven-development",
+  "license": "MIT",
+  "keywords": ["lean4", "formal-verification", "ldd", "typescript", "elixir"]
+}

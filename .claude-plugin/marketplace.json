@@ -1,0 +1,15 @@
+{
+  "name": "lean-driven-development",
+  "owner": {
+    "name": "Nimeet Shah"
+  },
+  "plugins": [
+    {
+      "name": "lean-driven-development",
+      "source": "./",
+      "description": "Spec-first Lean 4 verification, kernel auditing, and cross-language conformance for TypeScript and Elixir business logic.",
+      "version": "0.1.0",
+      "category": "development"
+    }
+  ]
+}
