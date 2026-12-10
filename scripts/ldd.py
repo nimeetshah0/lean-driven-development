@@ -31,7 +31,7 @@ def fail(msg: str, code: int = 1) -> int:
     return code
 
 
-def resolve_lake_binary() -> Optional[str]:
+def resolve_lake_binary(probe_cwd: Optional[Path] = None) -> Optional[str]:
     home = Path.home()
     asdf_dir = Path(os.environ.get("ASDF_DATA_DIR", str(home / ".asdf")))
     candidates: List[Path] = []
@@ -52,6 +52,7 @@ def resolve_lake_binary() -> Optional[str]:
             try:
                 res = subprocess.run(
                     [str(candidate), "--version"],
+                    cwd=str(probe_cwd) if probe_cwd and probe_cwd.exists() else None,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -395,7 +396,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if err or cfg is None:
         return fail(err or "Failed to load ldd.json")
 
-    lake_bin = resolve_lake_binary()
+    lake_bin = resolve_lake_binary(cwd / cfg.get("formalDir", "formal") if cfg else cwd)
     if not lake_bin:
         return fail("Lean 4 `lake` binary not found in PATH, ~/.asdf/shims, ~/.elan/bin, or mise shims.")
 
@@ -440,7 +441,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return fail(f"Toolchain sync failed: {sync_msg}")
 
     if args.live:
-        lake_bin = resolve_lake_binary()
+        lake_bin = resolve_lake_binary(cwd / cfg.get("formalDir", "formal") if cfg else cwd)
         if not lake_bin:
             return fail("`ldd verify --live` requires Lean 4 `lake`, which was not found.")
         if not args.skip_audit:
