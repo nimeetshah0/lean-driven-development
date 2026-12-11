@@ -49,11 +49,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.4.0", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.4.1", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.4.0", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.4.1", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -70,6 +70,10 @@ class TestLddPlugin(unittest.TestCase):
             res = run_cmd([str(LDD_BIN), "init"], cwd=proj)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertTrue((proj / "ldd.json").exists())
+            self.assertTrue((proj / "formal" / ".gitignore").exists())
+            gitignore_txt = (proj / "formal" / ".gitignore").read_text(encoding="utf-8")
+            self.assertIn(".lake/", gitignore_txt)
+            self.assertIn("lake-manifest.json", gitignore_txt)
             self.assertTrue((proj / "formal" / "lean-toolchain").exists())
             self.assertTrue((proj / "formal" / "lakefile.toml").exists())
             self.assertFalse((proj / "formal" / "MinimalApp" / "DiscountPolicy.lean").exists())

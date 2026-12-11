@@ -22,7 +22,8 @@ Use LDD **only** for a small, pure, discrete, high-consequence decision or state
 
 ## Step 2: Lean Spec & Non-Engineer Walkthrough (`ldd sample` — HUMAN GATE)
 
-Write pure types, decision functions, and universal safety theorems in `formal/<Namespace>/*.lean` **before** any host code. Forbid `sorry`, `admit`, `native_decide`, custom `axiom`, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`, and `opaque`.
+Write pure types, decision functions, and universal safety theorems in `formal/<Namespace>/<Flow>.lean` **before** any host code. Forbid `sorry`, `admit`, `native_decide`, custom `axiom`, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`, and `opaque`.
+- **One shared `formal/` Lake project per repo:** never create per-flow subprojects (`formal/<flow>/lakefile.toml`, `lean-toolchain`, `README.md`, or root barrel files). Put each new flow in **one** `.lean` file (`formal/<Namespace>/<Flow>.lean`; only split if >350 lines).
 
 1. Run `ldd sample --fn <Module.fn> --json` (and optional `--input '<json>'` for tricky scenarios). `ldd sample` runs `lake build` + kernel audit automatically. Never hand-simulate Lean outputs.
 2. Translate the results into a **Plain-English Scenario Walkthrough** readable by a non-engineer (zero code jargon, function/theorem names, internal tags, raw JSON, or `"same as #2"` back-references; use everyday units like `"$100"` instead of `10000` cents):

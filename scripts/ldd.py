@@ -244,6 +244,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         f'name = "{ns}"\n'
         f'globs = ["{ns}.+"]\n'
     )
+    formal_gitignore = ".lake/\nlake-manifest.json\n"
 
     ldd_cfg: Dict[str, Any] = {}
     if formal_rel != "formal":
@@ -268,6 +269,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         ]
         planned: List[Tuple[Path, str]] = [
             (cwd / "ldd.json", json.dumps(ldd_cfg, indent=2) + "\n"),
+            (formal_dir / ".gitignore", formal_gitignore),
             (formal_dir / "lean-toolchain", toolchain + "\n"),
             (formal_dir / "lakefile.toml", lakefile_toml),
             (formal_dir / ns / "DiscountPolicy.lean", spec_src),
@@ -291,6 +293,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     ldd_cfg["bindings"] = []
     plumbing: List[Tuple[Path, str]] = [
         (cwd / "ldd.json", json.dumps(ldd_cfg, indent=2) + "\n"),
+        (formal_dir / ".gitignore", formal_gitignore),
         (formal_dir / "lean-toolchain", toolchain + "\n"),
         (formal_dir / "lakefile.toml", lakefile_toml),
     ]
