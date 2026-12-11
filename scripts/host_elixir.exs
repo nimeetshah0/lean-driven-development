@@ -1,7 +1,20 @@
 defmodule Ldd.HostCodec do
   if Code.ensure_loaded?(:json) do
-    def encode!(term), do: :json.encode(term) |> IO.iodata_to_binary()
-    def decode!(bin), do: :json.decode(bin)
+    def encode!(term) do
+      :json.encode(term, &encode_value/2) |> IO.iodata_to_binary()
+    end
+
+    def decode!(bin) do
+      bin |> :json.decode() |> null_to_nil()
+    end
+
+    defp encode_value(nil, _encoder), do: "null"
+    defp encode_value(other, encoder), do: :json.encode_value(other, encoder)
+
+    defp null_to_nil(:null), do: nil
+    defp null_to_nil(list) when is_list(list), do: Enum.map(list, &null_to_nil/1)
+    defp null_to_nil(map) when is_map(map), do: Map.new(map, fn {k, v} -> {k, null_to_nil(v)} end)
+    defp null_to_nil(other), do: other
   else
     def encode!(term), do: Jason.encode!(term)
     def decode!(bin), do: Jason.decode!(bin)

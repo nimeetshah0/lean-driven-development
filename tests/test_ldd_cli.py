@@ -48,11 +48,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.3.0", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.3.1", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.3.0", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.3.1", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -289,6 +289,85 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIn("300/300 cases", res_verify.stdout)
             self.assertIn("[KILLED]", res_verify.stdout)
             self.assertEqual(ex_path.read_text(encoding="utf-8"), orig_ex)
+
+    @unittest.skipUnless(shutil.which("mix"), "Elixir `mix` not installed locally")
+    def test_elixir_option_nil_null_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "option_check"
+            (proj / "formal" / "OptionCheck").mkdir(parents=True)
+            (proj / "lib" / "option_check").mkdir(parents=True)
+            (proj / "mix.exs").write_text(
+                'defmodule OptionCheck.MixProject do\n'
+                '  use Mix.Project\n'
+                '  def project, do: [app: :option_check, version: "0.1.0", elixir: "~> 1.15"]\n'
+                '  def application, do: [extra_applications: [:logger]]\n'
+                'end\n',
+                encoding="utf-8",
+            )
+            (proj / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (proj / "formal" / "lakefile.toml").write_text(
+                'name = "optioncheck"\ndefaultTargets = ["OptionCheck"]\n\n'
+                '[[lean_lib]]\nname = "OptionCheck"\nglobs = ["OptionCheck.+"]\n',
+                encoding="utf-8",
+            )
+            (proj / "formal" / "OptionCheck" / "Rules.lean").write_text(
+                "namespace OptionCheck.Rules\n"
+                "inductive BlockReason where\n"
+                "  | suspended\n"
+                "  | cap_exceeded\n"
+                "structure CheckInput where\n"
+                "  isBlocked : Bool\n"
+                "  overrideCode : Option String\n"
+                "  tags : List (Option String)\n"
+                "structure CheckDecision where\n"
+                "  allowed : Bool\n"
+                "  blockReason : Option BlockReason\n"
+                "  echoCode : Option String\n"
+                "def evaluate (input : CheckInput) : CheckDecision :=\n"
+                "  if input.isBlocked then\n"
+                "    { allowed := false, blockReason := some .suspended, echoCode := input.overrideCode }\n"
+                "  else\n"
+                "    { allowed := true, blockReason := none, echoCode := input.overrideCode }\n"
+                "theorem allowed_has_no_block_reason (input : CheckInput) :\n"
+                "    (evaluate input).allowed = true -> (evaluate input).blockReason = none := by\n"
+                "  unfold evaluate\n"
+                "  split <;> simp_all\n"
+                "end OptionCheck.Rules\n",
+                encoding="utf-8",
+            )
+            (proj / "lib" / "option_check" / "rules.ex").write_text(
+                "defmodule OptionCheck.Rules do\n"
+                "  def evaluate(%{is_blocked: is_blocked, override_code: override_code, tags: _tags}) do\n"
+                "    echo = if is_nil(override_code), do: nil, else: override_code\n"
+                "    if is_blocked == true do\n"
+                "      %{allowed: false, block_reason: :suspended, echo_code: echo}\n"
+                "    else\n"
+                "      %{allowed: true, block_reason: nil, echo_code: echo}\n"
+                "    end\n"
+                "  end\n"
+                "end\n",
+                encoding="utf-8",
+            )
+            (proj / "ldd.json").write_text(
+                json.dumps(
+                    {
+                        "bindings": [
+                            {
+                                "lean": "OptionCheck.Rules.evaluate",
+                                "host": "OptionCheck.Rules.evaluate/1",
+                            }
+                        ]
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_cmd([str(LDD_BIN), "verify", "--cases", "200", "--mutate"], cwd=proj)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("200/200 cases", res.stdout)
+            self.assertIn("[KILLED]", res.stdout)
 
     def test_string_literal_harvesting_with_minimal_ldd_json(self):
         with tempfile.TemporaryDirectory() as tmp:
