@@ -2,19 +2,18 @@
 
 [![CI](https://github.com/nimeetshah0/lean-driven-development/actions/workflows/ci.yml/badge.svg)](https://github.com/nimeetshah0/lean-driven-development/actions/workflows/ci.yml)
 
-Spec-first Lean 4 verification, kernel auditing, and cross-language conformance for TypeScript and Elixir business logic.
+Spec-first Lean 4 verification, kernel auditing, and type-driven differential auto-fuzzing for TypeScript and Elixir business logic.
 
-## What Is in v0.1
+## How It Works
 
-- **Agent Skill (`skills/lean-driven-development/SKILL.md`):** Step 0 Lean-vs-PBT triage, ticket interview, pure-core boundary isolation, Lean spec authoring, **example-based oracle sign-off**, zero-Lean vector tests, and mandatory adoption mutation checks.
-- **Kernel Auditor (`scripts/ldd-audit.lean`):** Checks compiled `.olean` environments for `sorryAx`, `native_decide` (`Lean.ofReduceBool`/`Lean.trustCompiler`), custom axioms, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`/`opaque`, and theorem signature lockfile drift.
-- **`ldd` CLI (`bin/ldd`):** Zero-dependency Python 3.9+ CLI with `init`, `adopt`, `audit`, `verify`, and `doctor`.
-- **Language Templates (`scripts/templates/`):**
-  - Strict line-streaming NDJSON Lean 4 oracle (`StrictJson.lean` rejecting unknown keys)
-  - TypeScript runner (`node formal/ts_verify.mjs`)
-  - Standalone Elixir runner (`mix run --no-start formal/elixir_verify.exs`, bypassing app/Ecto boot)
+Write **only** your pure Lean spec (`formal/*.lean`), your pure TypeScript or Elixir function, and a 1-line binding in `ldd.json` — no hand-written JSON oracles, no NDJSON boilerplate, and no hand-written test vectors:
 
-> **Scope note (v0.1):** Lifecycle hooks and local telemetry are intentionally omitted in v0.1 while validating the core spec-first workflow on initial TypeScript and Elixir tickets.
+1. **Triage & Interview (`SKILL.md`):** Decide if Lean is justified, then clarify edge cases and invariants.
+2. **Pure Lean Spec & Kernel Audit (`ldd audit`):** Prove rules in Lean 4; `ldd-audit.lean` checks axioms, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`/`opaque`, and theorem lockfiles.
+3. **Auto-Sampled Sanity Check (`ldd sample`):** Auto-generates boundary inputs from Lean types and prints an `Input | Lean Output` table for quick human sign-off.
+4. **Type-Driven Auto-Fuzzing (`ldd verify`):** Reflects Lean parameter/return types and literal constants (`ldd-reflect.lean`), generates a hidden temporary Lean runner in `formal/.lake/`, and streams 2,000+ fuzzed inputs to both Lean and your TypeScript (`node`) or Elixir (`mix run --no-start`) function.
+
+> **Scope note (v0.1):** Lifecycle hooks and local telemetry are omitted in v0.1 while validating the core spec-first workflow on initial TypeScript and Elixir tickets.
 
 ## Harness Support Status
 
@@ -38,14 +37,14 @@ Copy or install into `~/.gemini/config/plugins/lean-driven-development/` (or run
 ## Quickstart
 
 ```bash
-# Greenfield TypeScript or Elixir project
 /path/to/plugin/bin/ldd init --lang typescript   # or --lang elixir
-cd formal && lake build && cd ..
 /path/to/plugin/bin/ldd audit --update-lock
-/path/to/plugin/bin/ldd verify          # zero-Lean vectors check
-/path/to/plugin/bin/ldd verify --live   # kernel audit + streaming differential fuzzing
+/path/to/plugin/bin/ldd sample
+/path/to/plugin/bin/ldd verify
+```
 
-# Brownfield existing Lean 4 project
+For existing Lean repositories (like `gbad`):
+```bash
 /path/to/plugin/bin/ldd adopt
 /path/to/plugin/bin/ldd doctor
 ```

@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test:
-    name: Manifests, CLI, Lean Kernel Audit & E2E
+    name: Manifests, CLI, Lean Kernel Audit, TypeScript & Elixir E2E
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,9 +21,13 @@ jobs:
         with:
           node-version: 22
 
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27.2"
+          elixir-version: "1.18.1"
+
       - uses: leanprover/lean-action@v1
         with:
-          toolchain: tests/lean_audit_fixtures/lean-toolchain
           lake-package-directory: tests/lean_audit_fixtures
 
       - name: Check shell script syntax

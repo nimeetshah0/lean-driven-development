@@ -10,21 +10,13 @@ on:
   workflow_dispatch:
 
 jobs:
-  vectors:
-    name: Conformance Vectors (Zero-Lean)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run default vector conformance
-        run: ldd verify
-
-  lean-live:
-    name: Lean Kernel Audit & Live Differential Fuzzing
+  ldd-verify:
+    name: Lean Kernel Audit & Differential Auto-Fuzzing
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: leanprover/lean-action@v1
         with:
-          toolchain: formal/lean-toolchain
-      - name: Run Lean audit and live differential verification
-        run: ldd verify --live
+          lake-package-directory: formal
+      - name: Run LDD audit and auto-fuzzing
+        run: ldd verify

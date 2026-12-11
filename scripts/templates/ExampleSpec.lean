@@ -1,4 +1,4 @@
-namespace __PROJECT_NAMESPACE__
+namespace __PROJECT_NAMESPACE__.DiscountPolicy
 
 inductive CustomerTier where
   | standard
@@ -79,4 +79,4 @@ theorem zero_cap_forces_zero_discount (input : DiscountInput)
   rw [hCap0]
   split <;> omega
 
-end __PROJECT_NAMESPACE__
+end __PROJECT_NAMESPACE__.DiscountPolicy

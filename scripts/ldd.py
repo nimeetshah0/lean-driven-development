@@ -2,28 +2,25 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = SCRIPT_DIR.parent
 TEMPLATES_DIR = SCRIPT_DIR / "templates"
 AUDIT_SCRIPT = SCRIPT_DIR / "ldd-audit.lean"
-
-INITIAL_VECTORS_NDJSON = (
-    '{"id":1,"scenario":"zero_subtotal","op":"evaluateDiscount","input":{"subtotalCents":0,"tier":"standard","couponPercent":20,"hardCapPercent":50},"expected":{"appliedPercent":20,"finalCents":0,"capped":false}}\n'
-    '{"id":2,"scenario":"negative_subtotal_clamped","op":"evaluateDiscount","input":{"subtotalCents":-500,"tier":"vip","couponPercent":25,"hardCapPercent":50},"expected":{"appliedPercent":35,"finalCents":0,"capped":false}}\n'
-    '{"id":3,"scenario":"zero_hard_cap","op":"evaluateDiscount","input":{"subtotalCents":10000,"tier":"vip","couponPercent":30,"hardCapPercent":0},"expected":{"appliedPercent":0,"finalCents":10000,"capped":true}}\n'
-    '{"id":4,"scenario":"vip_hits_cap","op":"evaluateDiscount","input":{"subtotalCents":10000,"tier":"vip","couponPercent":45,"hardCapPercent":50},"expected":{"appliedPercent":50,"finalCents":5000,"capped":true}}\n'
-    '{"id":5,"scenario":"standard_under_cap","op":"evaluateDiscount","input":{"subtotalCents":10000,"tier":"standard","couponPercent":25,"hardCapPercent":50},"expected":{"appliedPercent":25,"finalCents":7500,"capped":false}}\n'
-    '{"id":6,"scenario":"coupon_over_100_clamped","op":"evaluateDiscount","input":{"subtotalCents":10000,"tier":"standard","couponPercent":150,"hardCapPercent":80},"expected":{"appliedPercent":80,"finalCents":2000,"capped":true}}\n'
-)
+REFLECT_SCRIPT = SCRIPT_DIR / "ldd-reflect.lean"
+HOST_TS_SCRIPT = SCRIPT_DIR / "host_ts.mjs"
+HOST_ELIXIR_SCRIPT = SCRIPT_DIR / "host_elixir.exs"
 
 
 def fail(msg: str, code: int = 1) -> int:
@@ -47,12 +44,13 @@ def resolve_lake_binary(probe_cwd: Optional[Path] = None) -> Optional[str]:
             home / ".local" / "share" / "mise" / "shims" / "lake",
         ]
     )
+    cwd_arg = str(probe_cwd) if probe_cwd and probe_cwd.exists() else None
     for candidate in candidates:
         if candidate.exists() and os.access(candidate, os.X_OK):
             try:
                 res = subprocess.run(
                     [str(candidate), "--version"],
-                    cwd=str(probe_cwd) if probe_cwd and probe_cwd.exists() else None,
+                    cwd=cwd_arg,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -69,8 +67,9 @@ def detect_lean_toolchain() -> str:
     lean_bin = shutil.which("lean")
     if not lean_bin:
         for p in [
-            Path.home() / ".asdf" / "shims" / "lean",
             Path.home() / ".elan" / "bin" / "lean",
+            Path("/opt/homebrew/bin/lean"),
+            Path.home() / ".asdf" / "shims" / "lean",
         ]:
             if p.exists():
                 lean_bin = str(p)
@@ -123,6 +122,12 @@ def sanitize_namespace(name: str) -> str:
     return cleaned
 
 
+def to_snake_case(name: str) -> str:
+    s1 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    s2 = re.sub(r"([a-z\d])([A-Z])", r"\1_\2", s1)
+    return re.sub(r"[^a-z0-9_]+", "_", s2.lower()).strip("_")
+
+
 def check_toolchain_sync(cwd: Path, cfg: Dict[str, Any]) -> Tuple[bool, str]:
     sync_cfg = cfg.get("toolchainSync") or {}
     if not sync_cfg.get("enabled"):
@@ -153,60 +158,84 @@ def check_toolchain_sync(cwd: Path, cfg: Dict[str, Any]) -> Tuple[bool, str]:
     return True, f"synced at {tc_ver}"
 
 
+def discover_lean_modules(formal_dir: Path) -> List[str]:
+    mods: List[str] = []
+    if not formal_dir.exists():
+        return mods
+    for lean_file in sorted(formal_dir.rglob("*.lean")):
+        if ".lake" in lean_file.parts:
+            continue
+        rel = lean_file.relative_to(formal_dir)
+        if len(rel.parts) == 1 and rel.stem in {"Oracle", "StrictJson", "Main"}:
+            continue
+        if len(rel.parts) == 1 and (formal_dir / rel.stem).is_dir():
+            continue
+        mods.append(".".join(rel.with_suffix("").parts))
+    return mods
+
+
+def resolve_audit_modules(cwd: Path, cfg: Dict[str, Any]) -> List[str]:
+    if cfg.get("auditModules"):
+        return list(cfg["auditModules"])
+    mods: List[str] = []
+    for b in cfg.get("bindings") or []:
+        lean_fn = b.get("lean", "")
+        if "." in lean_fn:
+            mod = lean_fn.rsplit(".", 1)[0]
+            if mod not in mods:
+                mods.append(mod)
+    if mods:
+        return mods
+    return discover_lean_modules(cwd / cfg.get("formalDir", "formal"))
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
     ns = sanitize_namespace(args.project_name or cwd.name)
+    snake_ns = to_snake_case(ns) or "app_formal"
     lang = args.lang
     toolchain = detect_lean_toolchain()
 
     lakefile_toml = (
         f'name = "{ns.lower()}"\n'
-        f"defaultTargets = [\"oracle\"]\n\n"
+        f'defaultTargets = ["{ns}"]\n\n'
         f"[[lean_lib]]\n"
-        f'name = "StrictJson"\n\n'
-        f"[[lean_lib]]\n"
-        f'name = "{ns}"\n\n'
-        f"[[lean_exe]]\n"
-        f'name = "oracle"\n'
-        f'root = "Oracle"\n'
+        f'name = "{ns}"\n'
+        f'globs = ["{ns}.+"]\n'
     )
 
     spec_src = (TEMPLATES_DIR / "ExampleSpec.lean").read_text(encoding="utf-8").replace("__PROJECT_NAMESPACE__", ns)
-    oracle_src = (TEMPLATES_DIR / "ExampleOracle.lean").read_text(encoding="utf-8").replace("__PROJECT_NAMESPACE__", ns)
-    strict_json_src = (TEMPLATES_DIR / "StrictJson.lean").read_text(encoding="utf-8")
 
     if lang == "typescript":
-        verify_cmd = "node formal/ts_verify.mjs"
-        live_verify_cmd = "node formal/ts_verify.mjs --live"
-        runner_path = cwd / "formal" / "ts_verify.mjs"
-        runner_src = (TEMPLATES_DIR / "ts_verify.mjs").read_text(encoding="utf-8")
+        host_path = cwd / "src" / "discount_policy.ts"
+        host_src = (TEMPLATES_DIR / "ExampleHost.ts").read_text(encoding="utf-8")
+        binding_host = "src/discount_policy.ts#evaluateDiscount"
     else:
-        verify_cmd = "mix run --no-start formal/elixir_verify.exs"
-        live_verify_cmd = "mix run --no-start formal/elixir_verify.exs --live"
-        runner_path = cwd / "formal" / "elixir_verify.exs"
-        runner_src = (TEMPLATES_DIR / "elixir_verify.exs").read_text(encoding="utf-8")
+        host_path = cwd / "lib" / snake_ns / "discount_policy.ex"
+        host_src = (TEMPLATES_DIR / "ExampleHost.ex").read_text(encoding="utf-8").replace("__PROJECT_NAMESPACE__", ns)
+        binding_host = f"{ns}.DiscountPolicy.evaluate_discount/1"
 
     ldd_cfg = {
         "schemaVersion": 1,
         "formalDir": "formal",
+        "lang": lang,
         "auditModules": [f"{ns}.DiscountPolicy"],
         "lockFile": "formal/theorems.lock.json",
-        "vectorsFile": "formal/vectors.ndjson",
-        "verifyCommand": verify_cmd,
-        "liveVerifyCommand": live_verify_cmd,
         "toolchainSync": {"enabled": False, "toolVersions": ".tool-versions"},
-        "modules": [],
+        "bindings": [
+            {
+                "lean": f"{ns}.DiscountPolicy.evaluateDiscount",
+                "host": binding_host,
+            }
+        ],
     }
 
     planned: List[Tuple[Path, str]] = [
         (cwd / "ldd.json", json.dumps(ldd_cfg, indent=2) + "\n"),
         (cwd / "formal" / "lean-toolchain", toolchain + "\n"),
         (cwd / "formal" / "lakefile.toml", lakefile_toml),
-        (cwd / "formal" / "StrictJson.lean", strict_json_src),
         (cwd / "formal" / ns / "DiscountPolicy.lean", spec_src),
-        (cwd / "formal" / "Oracle.lean", oracle_src),
-        (cwd / "formal" / "vectors.ndjson", INITIAL_VECTORS_NDJSON),
-        (runner_path, runner_src),
+        (host_path, host_src),
     ]
 
     if not args.force:
@@ -220,41 +249,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     for path, content in planned:
         write_file_safe(path, content, force=args.force)
 
-    gitattr = cwd / ".gitattributes"
-    attr_line = "formal/vectors.ndjson linguist-generated=true\n"
-    if gitattr.exists():
-        existing = gitattr.read_text(encoding="utf-8")
-        if "formal/vectors.ndjson" not in existing:
-            if existing and not existing.endswith("\n"):
-                existing += "\n"
-            gitattr.write_text(existing + attr_line, encoding="utf-8")
-    else:
-        gitattr.write_text(attr_line, encoding="utf-8")
-
     print(f"Initialized LDD ({lang}, namespace={ns}, toolchain={toolchain}).")
     print("Next steps:")
-    print("  1. Build Lean oracle:   cd formal && lake build")
-    print("  2. Create theorem lock: ldd audit --update-lock")
-    print("  3. Run zero-Lean check: ldd verify")
-    print("  4. Run live fuzz check: ldd verify --live")
+    print("  1. Audit Lean proofs:     ldd audit --update-lock")
+    print("  2. Eyeball Lean outputs:  ldd sample")
+    print("  3. Run auto-fuzz verify:  ldd verify")
     return 0
-
-
-def discover_lean_modules(formal_dir: Path) -> List[str]:
-    mods: List[str] = []
-    if not formal_dir.exists():
-        return mods
-    for lean_file in sorted(formal_dir.rglob("*.lean")):
-        if ".lake" in lean_file.parts:
-            continue
-        rel = lean_file.relative_to(formal_dir)
-        if len(rel.parts) == 1 and rel.stem in {"Oracle", "StrictJson", "Main"}:
-            continue
-        if len(rel.parts) == 1 and (formal_dir / rel.stem).is_dir():
-            # Top-level barrel file like Badgy.lean
-            continue
-        mods.append(".".join(rel.with_suffix("").parts))
-    return mods
 
 
 def cmd_adopt(args: argparse.Namespace) -> int:
@@ -280,16 +280,9 @@ def cmd_adopt(args: argparse.Namespace) -> int:
             live_verify_cmd = "pnpm run verify:formal"
         if not verify_cmd and (cwd / "scripts" / "lean-conformance.test.mjs").exists():
             verify_cmd = "node scripts/lean-conformance.test.mjs"
-    if not verify_cmd and (cwd / "mix.exs").exists():
-        verify_cmd = "mix run --no-start formal/elixir_verify.exs"
-        live_verify_cmd = live_verify_cmd or "mix run --no-start formal/elixir_verify.exs --live"
 
-    if not verify_cmd:
+    if not verify_cmd and not live_verify_cmd:
         return fail("Could not auto-detect --verify-cmd. Pass --verify-cmd explicitly.")
-
-    vectors_file = "formal/vectors.ndjson"
-    if (formal_dir / "golden-vectors.json").exists() and not (formal_dir / "vectors.ndjson").exists():
-        vectors_file = "formal/golden-vectors.json"
 
     toolchain_sync = {
         "enabled": bool(args.toolchain_sync or (cwd / ".tool-versions").exists()),
@@ -301,11 +294,9 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         "formalDir": args.formal_dir,
         "auditModules": audit_modules,
         "lockFile": f"{args.formal_dir}/theorems.lock.json",
-        "vectorsFile": vectors_file,
-        "verifyCommand": verify_cmd,
+        "verifyCommand": verify_cmd or live_verify_cmd,
         "liveVerifyCommand": live_verify_cmd or verify_cmd,
         "toolchainSync": toolchain_sync,
-        "modules": [],
     }
 
     write_file_safe(cfg_path, json.dumps(cfg, indent=2) + "\n", force=True)
@@ -317,21 +308,26 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_kernel_audit(cwd: Path, cfg: Dict[str, Any], lake_bin: str) -> Tuple[int, Optional[Dict[str, Any]], str]:
-    formal_dir = cwd / cfg.get("formalDir", "formal")
-    modules = cfg.get("auditModules") or []
-    if not modules:
-        return 1, None, "No auditModules configured in ldd.json."
-
-    build_res = subprocess.run(
+def run_lake_build(formal_dir: Path, lake_bin: str) -> Tuple[int, str]:
+    res = subprocess.run(
         [lake_bin, "build"],
         cwd=str(formal_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
-    if build_res.returncode != 0:
-        return build_res.returncode, None, f"`lake build` failed:\n{build_res.stdout}"
+    return res.returncode, res.stdout
+
+
+def run_kernel_audit(cwd: Path, cfg: Dict[str, Any], lake_bin: str) -> Tuple[int, Optional[Dict[str, Any]], str]:
+    formal_dir = cwd / cfg.get("formalDir", "formal")
+    modules = resolve_audit_modules(cwd, cfg)
+    if not modules:
+        return 1, None, "No auditModules or bindings configured in ldd.json."
+
+    b_rc, b_out = run_lake_build(formal_dir, lake_bin)
+    if b_rc != 0:
+        return b_rc, None, f"`lake build` failed:\n{b_out}"
 
     audit_res = subprocess.run(
         [lake_bin, "env", "lean", "--run", str(AUDIT_SCRIPT), "--", *modules],
@@ -396,9 +392,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if err or cfg is None:
         return fail(err or "Failed to load ldd.json")
 
-    lake_bin = resolve_lake_binary(cwd / cfg.get("formalDir", "formal") if cfg else cwd)
+    formal_dir = cwd / cfg.get("formalDir", "formal")
+    lake_bin = resolve_lake_binary(formal_dir)
     if not lake_bin:
-        return fail("Lean 4 `lake` binary not found in PATH, ~/.asdf/shims, ~/.elan/bin, or mise shims.")
+        return fail("Lean 4 `lake` binary not found in PATH, ~/.elan/bin, ~/.asdf/shims, or mise shims.")
 
     rc, report, stderr = run_kernel_audit(cwd, cfg, lake_bin)
     if report is None:
@@ -415,7 +412,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2))
         return 0 if overall_ok else 1
 
-    print(f"Kernel audit: {'PASS' if report.get('ok') else 'FAIL'} ({report.get('theoremCount', 0)} theorems across {', '.join(report.get('modules', []))})")
+    print(
+        f"Kernel audit: {'PASS' if report.get('ok') else 'FAIL'} "
+        f"({report.get('theoremCount', 0)} theorems across {', '.join(report.get('modules', []))})"
+    )
     for v in report.get("violations", []):
         print(f"  [VIOLATION:{v['kind']}] {v['decl']}: {v['detail']}", file=sys.stderr)
     if args.update_lock and report.get("ok"):
@@ -430,6 +430,546 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0 if overall_ok else 1
 
 
+def reflect_bindings(cwd: Path, cfg: Dict[str, Any], lake_bin: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    formal_dir = cwd / cfg.get("formalDir", "formal")
+    modules = resolve_audit_modules(cwd, cfg)
+    fns = [b["lean"] for b in (cfg.get("bindings") or [])]
+    if not modules or not fns:
+        return None, "No bindings configured in ldd.json."
+
+    res = subprocess.run(
+        [
+            lake_bin,
+            "env",
+            "lean",
+            "--run",
+            str(REFLECT_SCRIPT),
+            "--",
+            "--modules",
+            ",".join(modules),
+            "--fns",
+            ",".join(fns),
+        ],
+        cwd=str(formal_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return None, f"ldd-reflect failed:\n{res.stderr}\n{res.stdout}"
+    try:
+        return json.loads(res.stdout.strip().splitlines()[-1]), ""
+    except json.JSONDecodeError as exc:
+        return None, f"Failed to parse ldd-reflect output ({exc}):\n{res.stdout}"
+
+
+def safe_ident(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", name)
+
+
+def collect_named_types(schema: Dict[str, Any], seen: Set[str], out: List[Dict[str, Any]]) -> None:
+    kind = schema.get("kind")
+    if kind in {"option", "list"}:
+        collect_named_types(schema["inner"], seen, out)
+    elif kind == "struct":
+        for f in schema["fields"]:
+            collect_named_types(f["type"], seen, out)
+        name = schema["name"]
+        if name not in seen:
+            seen.add(name)
+            out.append(schema)
+    elif kind == "enum":
+        name = schema["name"]
+        if name not in seen:
+            seen.add(name)
+            out.append(schema)
+
+
+def lean_decode_expr(schema: Dict[str, Any], var_name: str) -> str:
+    kind = schema["kind"]
+    if kind == "int":
+        return f"Lean.fromJson? (α := Int) {var_name}"
+    if kind == "nat":
+        return f"Lean.fromJson? (α := Nat) {var_name}"
+    if kind == "bool":
+        return f"Lean.fromJson? (α := Bool) {var_name}"
+    if kind == "string":
+        return f"Lean.fromJson? (α := String) {var_name}"
+    if kind == "option":
+        inner = lean_decode_expr(schema["inner"], "v")
+        return f"(match {var_name} with | .null => .ok none | v => ({inner}).map some)"
+    if kind == "list":
+        inner = lean_decode_expr(schema["inner"], "v")
+        map_expr = f"(do let arr ← {var_name}.getArr?; let xs ← arr.toList.mapM (fun v => {inner})"
+        if schema.get("isArray"):
+            return map_expr + "; return xs.toArray)"
+        return map_expr + "; return xs)"
+    if kind in {"enum", "struct"}:
+        return f"decode_{safe_ident(schema['name'])} {var_name}"
+    raise ValueError(f"Unsupported schema kind: {kind}")
+
+
+def lean_encode_expr(schema: Dict[str, Any], var_name: str) -> str:
+    kind = schema["kind"]
+    if kind in {"int", "nat", "bool", "string"}:
+        return f"Lean.toJson {var_name}"
+    if kind == "option":
+        inner = lean_encode_expr(schema["inner"], "v")
+        return f"(match {var_name} with | none => Lean.Json.null | some v => {inner})"
+    if kind == "list":
+        inner = lean_encode_expr(schema["inner"], "v")
+        if schema.get("isArray"):
+            return f"Lean.Json.arr ({var_name}.map (fun v => {inner}))"
+        return f"Lean.Json.arr ({var_name}.toArray.map (fun v => {inner}))"
+    if kind in {"enum", "struct"}:
+        return f"encode_{safe_ident(schema['name'])} {var_name}"
+    raise ValueError(f"Unsupported schema kind: {kind}")
+
+
+def generate_lean_runner(reflection: Dict[str, Any], out_path: Path) -> None:
+    seen: Set[str] = set()
+    named_types: List[Dict[str, Any]] = []
+    for fn in reflection.get("functions", []):
+        for p in fn.get("params", []):
+            collect_named_types(p["type"], seen, named_types)
+        collect_named_types(fn["returnType"], seen, named_types)
+
+    lines: List[str] = ["import Lean"]
+    for mod in reflection.get("modules", []):
+        lines.append(f"import {mod}")
+    lines.append("")
+    lines.append("open Lean")
+    lines.append("")
+
+    for t in named_types:
+        sname = t["name"]
+        ident = safe_ident(sname)
+        if t["kind"] == "enum":
+            lines.append(f"private def decode_{ident} (j : Json) : Except String {sname} := do")
+            lines.append("  match j with")
+            for c in t["ctors"]:
+                lines.append(f'  | .str "{c}" => return .{c}')
+            lines.append(f'  | other => throw s!"Invalid {sname}: {{other.compress}}"')
+            lines.append("")
+            lines.append(f"private def encode_{ident} (x : {sname}) : Json := match x with")
+            for c in t["ctors"]:
+                lines.append(f'  | .{c} => Json.str "{c}"')
+            lines.append("")
+        elif t["kind"] == "struct":
+            field_names = [f["name"] for f in t["fields"]]
+            allowed_lit = "[" + ", ".join(f'"{fn}"' for fn in field_names) + "]"
+            lines.append(f"private def decode_{ident} (j : Json) : Except String {sname} := do")
+            lines.append("  let obj ← j.getObj?")
+            lines.append(f"  let allowed : List String := {allowed_lit}")
+            lines.append("  for (k, _) in obj.toArray do")
+            lines.append("    if !allowed.contains k then")
+            lines.append('      throw s!"Unknown JSON field \'{k}\'"')
+            for f in t["fields"]:
+                fn = f["name"]
+                ft = f["type"]
+                if ft["kind"] == "option":
+                    dec = lean_decode_expr(ft, "rawVal")
+                    lines.append(f'  let f_{fn} ← match obj.get? "{fn}" with')
+                    lines.append("    | none => pure none")
+                    lines.append(f"    | some rawVal => {dec}")
+                else:
+                    dec = lean_decode_expr(ft, "rawVal")
+                    lines.append(f'  let f_{fn} ← match obj.get? "{fn}" with')
+                    lines.append(f'    | none => throw "Missing required field \'{fn}\'"')
+                    lines.append(f"    | some rawVal => {dec}")
+            struct_assigns = ", ".join(f"{fn} := f_{fn}" for fn in field_names)
+            lines.append(f"  return {{ {struct_assigns} }}")
+            lines.append("")
+            field_pairs = ", ".join(
+                f'("{fn}", {lean_encode_expr(f["type"], f"x.{fn}")})' for f in t["fields"] for fn in [f["name"]]
+            )
+            lines.append(f"private def encode_{ident} (x : {sname}) : Json :=")
+            lines.append(f"  Json.mkObj [{field_pairs}]")
+            lines.append("")
+
+    lines.append("private def dispatchFn (fnName : String) (args : Array Json) : Except String Json := do")
+    lines.append("  match fnName with")
+    for fn in reflection.get("functions", []):
+        fname = fn["name"]
+        params = fn.get("params", [])
+        lines.append(f'  | "{fname}" =>')
+        lines.append(f"    if args.size != {len(params)} then")
+        lines.append(f'      throw s!"Expected {len(params)} args for {fname}, got {{args.size}}"')
+        arg_vars = []
+        for idx, p in enumerate(params):
+            dec = lean_decode_expr(p["type"], f"args[{idx}]!")
+            lines.append(f"    let a{idx} ← {dec}")
+            arg_vars.append(f"a{idx}")
+        call_expr = f"{fname} {' '.join(arg_vars)}".strip()
+        lines.append(f"    let res := {call_expr}")
+        enc = lean_encode_expr(fn["returnType"], "res")
+        lines.append(f"    return {enc}")
+    lines.append('  | other => throw s!"Unknown Lean function: {other}"')
+    lines.append("")
+    lines.extend(
+        [
+            "private def handleLine (line : String) : String :=",
+            "  match Json.parse line with",
+            '  | .error err => (Json.mkObj [("ok", Json.bool false), ("error", Json.str err)]).compress',
+            "  | .ok j =>",
+            '    let reqId := (j.getObjVal? "id").toOption.getD Json.null',
+            '    match j.getObjValAs? String "fn", j.getObjVal? "args" with',
+            "    | .ok fnName, .ok (.arr args) =>",
+            "      match dispatchFn fnName args with",
+            '      | .ok res => (Json.mkObj [("id", reqId), ("ok", Json.bool true), ("result", res)]).compress',
+            '      | .error err => (Json.mkObj [("id", reqId), ("ok", Json.bool false), ("error", Json.str err)]).compress',
+            '    | _, _ => (Json.mkObj [("id", reqId), ("ok", Json.bool false), ("error", Json.str "Expected {fn, args}")]).compress',
+            "",
+            "partial def streamLoop (stdin stdout : IO.FS.Stream) : IO Unit := do",
+            "  let line ← stdin.getLine",
+            "  if line.isEmpty then return ()",
+            "  let trimmed := line.trimAscii.toString",
+            "  if !trimmed.isEmpty then",
+            "    stdout.putStrLn (handleLine trimmed)",
+            "    stdout.flush",
+            "  streamLoop stdin stdout",
+            "",
+            "def main : IO UInt32 := do",
+            "  streamLoop (← IO.getStdin) (← IO.getStdout)",
+            "  return 0",
+        ]
+    )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_int_pool(literals: List[int], non_negative: bool) -> List[int]:
+    vals: Set[int] = {0, 1, 2, 100, 10000}
+    if not non_negative:
+        vals.update({-1000, -1})
+    for lit in literals:
+        for cand in (lit - 1, lit, lit + 1):
+            if not non_negative or cand >= 0:
+                vals.add(cand)
+        if not non_negative and -lit not in vals:
+            vals.add(-lit)
+    return sorted(vals)
+
+
+def boundary_values_for_type(schema: Dict[str, Any], int_pool: List[int], nat_pool: List[int]) -> List[Any]:
+    kind = schema["kind"]
+    if kind == "int":
+        return int_pool[:8] if len(int_pool) > 8 else int_pool
+    if kind == "nat":
+        return nat_pool[:8] if len(nat_pool) > 8 else nat_pool
+    if kind == "bool":
+        return [False, True]
+    if kind == "string":
+        return ["", " ", "alice@example.com", "VIP"]
+    if kind == "enum":
+        return list(schema["ctors"])
+    if kind == "option":
+        return [None] + boundary_values_for_type(schema["inner"], int_pool, nat_pool)[:3]
+    if kind == "list":
+        inner_vals = boundary_values_for_type(schema["inner"], int_pool, nat_pool)
+        return [[], [inner_vals[0]], inner_vals[:2]]
+    if kind == "struct":
+        fields = schema["fields"]
+        per_field = [boundary_values_for_type(f["type"], int_pool, nat_pool) for f in fields]
+        max_len = max((len(v) for v in per_field), default=1)
+        out = []
+        for idx in range(max_len):
+            obj = {}
+            for f, choices in zip(fields, per_field):
+                obj[f["name"]] = choices[idx % len(choices)]
+            out.append(obj)
+        return out
+    return [None]
+
+
+def random_value_for_type(schema: Dict[str, Any], rng: random.Random, int_pool: List[int], nat_pool: List[int]) -> Any:
+    kind = schema["kind"]
+    if kind == "int":
+        if rng.random() < 0.8:
+            return rng.choice(int_pool)
+        return rng.randint(-100000, 100000)
+    if kind == "nat":
+        if rng.random() < 0.8:
+            return rng.choice(nat_pool)
+        return rng.randint(0, 100000)
+    if kind == "bool":
+        return rng.random() < 0.5
+    if kind == "string":
+        return rng.choice(["", " ", "  alice@example.com ", "ALICE@EXAMPLE.COM", "bob", "vip"])
+    if kind == "enum":
+        return rng.choice(schema["ctors"])
+    if kind == "option":
+        if rng.random() < 0.25:
+            return None
+        return random_value_for_type(schema["inner"], rng, int_pool, nat_pool)
+    if kind == "list":
+        length = rng.choice([0, 1, 2, 3])
+        return [random_value_for_type(schema["inner"], rng, int_pool, nat_pool) for _ in range(length)]
+    if kind == "struct":
+        return {
+            f["name"]: random_value_for_type(f["type"], rng, int_pool, nat_pool)
+            for f in schema["fields"]
+        }
+    return None
+
+
+def generate_cases_for_fn(fn_schema: Dict[str, Any], count: int, seed: int) -> List[List[Any]]:
+    rng = random.Random(seed)
+    literals = fn_schema.get("literals", [])
+    int_pool = build_int_pool(literals, non_negative=False)
+    nat_pool = build_int_pool(literals, non_negative=True)
+    params = fn_schema.get("params", [])
+
+    cases: List[List[Any]] = []
+    if params:
+        per_param = [boundary_values_for_type(p["type"], int_pool, nat_pool) for p in params]
+        max_b = max(len(x) for x in per_param)
+        for i in range(min(max_b, count)):
+            cases.append([choices[i % len(choices)] for choices in per_param])
+
+    while len(cases) < count:
+        cases.append([random_value_for_type(p["type"], rng, int_pool, nat_pool) for p in params])
+    return cases
+
+
+def summarize_return_coverage(ret_schema: Dict[str, Any], results: List[Any]) -> List[str]:
+    notes: List[str] = []
+    if ret_schema["kind"] == "bool":
+        t = sum(1 for r in results if r is True)
+        f = sum(1 for r in results if r is False)
+        notes.append(f"bool(true={t}, false={f})")
+    elif ret_schema["kind"] == "enum":
+        counts = {c: sum(1 for r in results if r == c) for c in ret_schema["ctors"]}
+        notes.append("enum(" + ", ".join(f"{k}={v}" for k, v in counts.items()) + ")")
+    elif ret_schema["kind"] == "struct":
+        for f in ret_schema["fields"]:
+            fn = f["name"]
+            ft = f["type"]
+            if ft["kind"] == "bool":
+                t = sum(1 for r in results if isinstance(r, dict) and r.get(fn) is True)
+                fl = sum(1 for r in results if isinstance(r, dict) and r.get(fn) is False)
+                notes.append(f"{fn}(true={t}, false={fl})")
+            elif ft["kind"] == "enum":
+                counts = {c: sum(1 for r in results if isinstance(r, dict) and r.get(fn) == c) for c in ft["ctors"]}
+                notes.append(f"{fn}(" + ", ".join(f"{k}={v}" for k, v in counts.items()) + ")")
+    return notes
+
+
+def cmd_sample(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    cfg, err = load_config(cwd)
+    if err or cfg is None:
+        return fail(err or "Failed to load ldd.json")
+
+    formal_dir = cwd / cfg.get("formalDir", "formal")
+    lake_bin = resolve_lake_binary(formal_dir)
+    if not lake_bin:
+        return fail("`ldd sample` requires Lean 4 `lake`.")
+
+    b_rc, b_out = run_lake_build(formal_dir, lake_bin)
+    if b_rc != 0:
+        return fail(f"`lake build` failed:\n{b_out}")
+
+    reflection, r_err = reflect_bindings(cwd, cfg, lake_bin)
+    if reflection is None:
+        return fail(r_err)
+
+    runner_path = formal_dir / ".lake" / "ldd_runner.lean"
+    generate_lean_runner(reflection, runner_path)
+
+    proc = subprocess.Popen(
+        [lake_bin, "env", "lean", "--run", str(runner_path)],
+        cwd=str(formal_dir),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    req_id = 0
+    rows: List[Tuple[int, str, str, str]] = []
+    for fn_schema in reflection["functions"]:
+        if args.fn and fn_schema["name"] != args.fn:
+            continue
+        cases = generate_cases_for_fn(fn_schema, args.count, args.seed)
+        for case_args in cases:
+            req_id += 1
+            req = {"id": req_id, "fn": fn_schema["name"], "args": case_args}
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            if not line:
+                err_out = proc.stderr.read() if proc.stderr else ""
+                proc.kill()
+                return fail(f"Lean runner exited unexpectedly: {err_out}")
+            resp = json.loads(line)
+            if not resp.get("ok"):
+                proc.kill()
+                return fail(f"Lean runner error: {resp.get('error')}")
+            inp_str = json.dumps(case_args[0] if len(case_args) == 1 else case_args, separators=(",", ":"))
+            out_str = json.dumps(resp["result"], separators=(",", ":"))
+            rows.append((req_id, fn_schema["name"], inp_str, out_str))
+
+    proc.stdin.close()
+    proc.wait()
+
+    print("| # | Function | Input | Lean Output |")
+    print("| --- | --- | --- | --- |")
+    for idx, fname, inp_s, out_s in rows:
+        print(f"| {idx} | `{fname}` | `{inp_s}` | `{out_s}` |")
+    return 0
+
+
+def start_host_runner(cwd: Path, cfg: Dict[str, Any], reflection: Dict[str, Any]) -> Tuple[Optional[subprocess.Popen[str]], Optional[Path], str]:
+    lang = cfg.get("lang")
+    bindings_cfg = cfg.get("bindings") or []
+    if not lang:
+        if any("#" in b.get("host", "") for b in bindings_cfg):
+            lang = "typescript"
+        else:
+            lang = "elixir"
+
+    fn_map = {fn["name"]: fn for fn in reflection.get("functions", [])}
+    enriched_bindings = []
+    for b in bindings_cfg:
+        fn_meta = fn_map.get(b["lean"], {})
+        enriched_bindings.append(
+            {
+                **b,
+                "params": fn_meta.get("params", []),
+                "returnType": fn_meta.get("returnType", {}),
+            }
+        )
+
+    fd, tmp_name = tempfile.mkstemp(prefix="ldd_bindings_", suffix=".json")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    tmp_path.write_text(json.dumps({"bindings": enriched_bindings}), encoding="utf-8")
+
+    if lang == "typescript":
+        node_bin = shutil.which("node") or str(Path.home() / ".asdf" / "shims" / "node")
+        cmd = [node_bin, str(HOST_TS_SCRIPT), str(tmp_path)]
+    elif lang == "elixir":
+        mix_bin = shutil.which("mix")
+        if not mix_bin:
+            return None, tmp_path, "`mix` binary not found in PATH."
+        cmd = [mix_bin, "run", "--no-start", str(HOST_ELIXIR_SCRIPT), "--", str(tmp_path)]
+    else:
+        return None, tmp_path, f"Unsupported lang '{lang}' in ldd.json."
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc, tmp_path, ""
+
+
+def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: argparse.Namespace) -> int:
+    formal_dir = cwd / cfg.get("formalDir", "formal")
+    reflection, r_err = reflect_bindings(cwd, cfg, lake_bin)
+    if reflection is None:
+        return fail(r_err)
+
+    runner_path = formal_dir / ".lake" / "ldd_runner.lean"
+    generate_lean_runner(reflection, runner_path)
+
+    lean_proc = subprocess.Popen(
+        [lake_bin, "env", "lean", "--run", str(runner_path)],
+        cwd=str(formal_dir),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    host_proc, tmp_bindings_path, host_err = start_host_runner(cwd, cfg, reflection)
+    if host_proc is None:
+        lean_proc.kill()
+        if tmp_bindings_path and tmp_bindings_path.exists():
+            tmp_bindings_path.unlink()
+        return fail(host_err)
+
+    try:
+        assert lean_proc.stdin is not None and lean_proc.stdout is not None
+        assert host_proc.stdin is not None and host_proc.stdout is not None
+
+        total_checked = 0
+        for fn_schema in reflection["functions"]:
+            fname = fn_schema["name"]
+            all_cases = generate_cases_for_fn(fn_schema, args.cases, args.seed)
+            indices = [args.case - 1] if args.case is not None else list(range(len(all_cases)))
+            results: List[Any] = []
+
+            for idx in indices:
+                if idx < 0 or idx >= len(all_cases):
+                    return fail(f"--case {args.case} out of range (1..{len(all_cases)})")
+                case_args = all_cases[idx]
+                case_num = idx + 1
+                req = {"id": case_num, "fn": fname, "args": case_args}
+                req_line = json.dumps(req) + "\n"
+
+                lean_proc.stdin.write(req_line)
+                lean_proc.stdin.flush()
+                host_proc.stdin.write(req_line)
+                host_proc.stdin.flush()
+
+                lean_line = lean_proc.stdout.readline()
+                if not lean_line:
+                    err_s = lean_proc.stderr.read() if lean_proc.stderr else ""
+                    return fail(f"Lean runner exited unexpectedly at {fname} case #{case_num}: {err_s}")
+
+                host_line = host_proc.stdout.readline()
+                if not host_line:
+                    err_s = host_proc.stderr.read() if host_proc.stderr else ""
+                    return fail(f"Host runner exited unexpectedly at {fname} case #{case_num}: {err_s}")
+
+                lean_resp = json.loads(lean_line)
+                host_resp = json.loads(host_line)
+
+                if lean_resp.get("id") != case_num or not lean_resp.get("ok"):
+                    return fail(f"Lean error on {fname} case #{case_num}: {lean_resp}")
+                if host_resp.get("id") != case_num or not host_resp.get("ok"):
+                    return fail(f"Host error on {fname} case #{case_num}: {host_resp}")
+
+                lean_val = lean_resp["result"]
+                host_val = host_resp["result"]
+                if lean_val != host_val:
+                    print(f"ldd: MISMATCH in {fname} (seed={args.seed}, case={case_num})", file=sys.stderr)
+                    print(f"  input: {json.dumps(case_args)}", file=sys.stderr)
+                    print(f"  lean:  {json.dumps(lean_val)}", file=sys.stderr)
+                    print(f"  host:  {json.dumps(host_val)}", file=sys.stderr)
+                    print(f"  replay: ldd verify --seed {args.seed} --case {case_num}", file=sys.stderr)
+                    return 1
+
+                results.append(lean_val)
+                total_checked += 1
+
+            cov = summarize_return_coverage(fn_schema["returnType"], results)
+            cov_str = f" [{'; '.join(cov)}]" if cov else ""
+            print(f"✓ Auto-fuzz parity passed: {fname} ({len(indices)}/{len(indices)} cases, seed={args.seed}){cov_str}")
+
+        print(f"All LDD auto-fuzz checks passed ({total_checked} total evaluations).")
+        return 0
+    finally:
+        for p in (lean_proc, host_proc):
+            try:
+                if p.stdin:
+                    p.stdin.close()
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        if tmp_bindings_path and tmp_bindings_path.exists():
+            tmp_bindings_path.unlink()
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
     cfg, err = load_config(cwd)
@@ -440,8 +980,22 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if not sync_ok:
         return fail(f"Toolchain sync failed: {sync_msg}")
 
+    formal_dir = cwd / cfg.get("formalDir", "formal")
+    has_bindings = bool(cfg.get("bindings"))
+
+    if has_bindings:
+        lake_bin = resolve_lake_binary(formal_dir)
+        if not lake_bin:
+            return fail("`ldd verify` with auto-fuzzing requires Lean 4 `lake`.")
+        if not args.skip_audit:
+            audit_rc = cmd_audit(argparse.Namespace(update_lock=False, json=False))
+            if audit_rc != 0:
+                return audit_rc
+        return run_auto_fuzz_verify(cwd, cfg, lake_bin, args)
+
+    # Brownfield verifyCommand / liveVerifyCommand path (e.g. gbad)
     if args.live:
-        lake_bin = resolve_lake_binary(cwd / cfg.get("formalDir", "formal") if cfg else cwd)
+        lake_bin = resolve_lake_binary(formal_dir)
         if not lake_bin:
             return fail("`ldd verify --live` requires Lean 4 `lake`, which was not found.")
         if not args.skip_audit:
@@ -451,14 +1005,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
         cmd = cfg.get("liveVerifyCommand") or cfg.get("verifyCommand")
         if not cmd:
             return fail("No liveVerifyCommand or verifyCommand configured in ldd.json.")
-        print("Mode: live (Lean kernel audit + differential verification)")
+        print("Mode: live (Lean kernel audit + brownfield verifier)")
         res = subprocess.run(cmd, cwd=str(cwd), shell=True)
         return res.returncode
 
     cmd = cfg.get("verifyCommand")
     if not cmd:
-        return fail("No verifyCommand configured in ldd.json.")
-    print("Mode: vectors-only (no Lean run)")
+        return fail("No bindings or verifyCommand configured in ldd.json.")
+    print("Mode: brownfield verifyCommand")
     res = subprocess.run(cmd, cwd=str(cwd), shell=True)
     return res.returncode
 
@@ -470,12 +1024,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     checks.append({"name": "python3", "ok": sys.version_info >= (3, 9), "detail": py_ver})
 
-    lake_bin = resolve_lake_binary()
-    lake_detail = "not found (vectors-only mode still works)"
+    formal_probe = (cwd / "formal") if (cwd / "formal").exists() else cwd
+    lake_bin = resolve_lake_binary(formal_probe)
+    lake_detail = "not found"
     if lake_bin:
-        res = subprocess.run([lake_bin, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        res = subprocess.run(
+            [lake_bin, "--version"],
+            cwd=str(formal_probe),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
         lake_detail = f"{lake_bin} ({res.stdout.strip()})"
-    checks.append({"name": "lake", "ok": lake_bin is not None, "optional": True, "detail": lake_detail})
+    checks.append({"name": "lake", "ok": lake_bin is not None, "detail": lake_detail})
 
     cfg, cfg_err = load_config(cwd)
     checks.append({"name": "ldd.json", "ok": cfg is not None, "detail": cfg_err or "schemaVersion=1 valid"})
@@ -491,9 +1052,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         sync_ok, sync_msg = check_toolchain_sync(cwd, cfg)
         checks.append({"name": "toolchainSync", "ok": sync_ok, "detail": sync_msg})
 
-        vec_path = cwd / cfg.get("vectorsFile", "formal/vectors.ndjson")
-        checks.append({"name": "vectorsFile", "ok": vec_path.exists(), "detail": str(vec_path)})
-
         lock_path = cwd / cfg.get("lockFile", "formal/theorems.lock.json")
         checks.append({
             "name": "lockFile",
@@ -502,7 +1060,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "detail": str(lock_path) if lock_path.exists() else "not created yet (run `ldd audit --update-lock`)",
         })
 
-    node_bin = shutil.which("node")
+    node_bin = shutil.which("node") or (str(Path.home() / ".asdf" / "shims" / "node") if (Path.home() / ".asdf" / "shims" / "node").exists() else None)
     mix_bin = shutil.which("mix")
     checks.append({
         "name": "hostRuntimes",
@@ -526,7 +1084,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ldd", description="Lean-Driven Development (LDD) CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Bootstrap a new LDD formal/ workspace")
+    p_init = sub.add_parser("init", help="Bootstrap a minimal Lean 4 + host LDD workspace")
     p_init.add_argument("--lang", choices=["typescript", "elixir"], required=True)
     p_init.add_argument("--project-name", default=None)
     p_init.add_argument("--force", action="store_true")
@@ -546,9 +1104,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--json", action="store_true")
     p_audit.set_defaults(func=cmd_audit)
 
-    p_verify = sub.add_parser("verify", help="Run conformance verification (vectors-only by default, or --live)")
-    p_verify.add_argument("--live", action="store_true")
+    p_sample = sub.add_parser("sample", help="Auto-generate boundary inputs and print Lean outputs for sign-off")
+    p_sample.add_argument("--count", type=int, default=8)
+    p_sample.add_argument("--seed", type=int, default=20261211)
+    p_sample.add_argument("--fn", default=None)
+    p_sample.set_defaults(func=cmd_sample)
+
+    p_verify = sub.add_parser("verify", help="Run kernel audit and type-driven differential auto-fuzzing")
+    p_verify.add_argument("--cases", type=int, default=2000)
+    p_verify.add_argument("--seed", type=int, default=20261211)
+    p_verify.add_argument("--case", type=int, default=None)
     p_verify.add_argument("--skip-audit", action="store_true")
+    p_verify.add_argument("--live", action="store_true")
     p_verify.set_defaults(func=cmd_verify)
 
     p_doctor = sub.add_parser("doctor", help="Inspect toolchain, manifest, and runtime readiness")
