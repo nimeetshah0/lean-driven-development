@@ -40,11 +40,11 @@ for await (const line of rl) {
     reqId = req.id ?? null;
     const fn = dispatch.get(req.fn);
     if (!fn) {
-      process.stdout.write(JSON.stringify({ id: reqId, ok: false, error: `Unbound function: ${req.fn}` }) + "\n");
+      process.stdout.write("LDD_JSON:" + JSON.stringify({ id: reqId, ok: false, error: `Unbound function: ${req.fn}` }) + "\n");
       continue;
     }
     const result = await fn(...(req.args || []));
-    process.stdout.write(JSON.stringify({ id: reqId, ok: true, result }) + "\n");
+    process.stdout.write("LDD_JSON:" + JSON.stringify({ id: reqId, ok: true, result }) + "\n");
   } catch (err) {
     process.stdout.write(
       JSON.stringify({ id: reqId, ok: false, error: err instanceof Error ? err.message : String(err) }) + "\n"

@@ -923,10 +923,16 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
                     err_s = lean_proc.stderr.read() if lean_proc.stderr else ""
                     return fail(f"Lean runner exited unexpectedly at {fname} case #{case_num}: {err_s}")
 
-                host_line = host_proc.stdout.readline()
-                if not host_line:
-                    err_s = host_proc.stderr.read() if host_proc.stderr else ""
-                    return fail(f"Host runner exited unexpectedly at {fname} case #{case_num}: {err_s}")
+                host_line = ""
+                while True:
+                    raw_host_line = host_proc.stdout.readline()
+                    if not raw_host_line:
+                        err_s = host_proc.stderr.read() if host_proc.stderr else ""
+                        return fail(f"Host runner exited unexpectedly at {fname} case #{case_num}: {err_s}")
+                    stripped_host = raw_host_line.strip()
+                    if stripped_host.startswith("LDD_JSON:"):
+                        host_line = stripped_host[len("LDD_JSON:"):]
+                        break
 
                 lean_resp = json.loads(lean_line)
                 host_resp = json.loads(host_line)

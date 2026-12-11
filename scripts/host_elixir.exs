@@ -41,7 +41,7 @@ defmodule Ldd.HostRunner do
 
         if trimmed != "" do
           resp = handle_line(trimmed, dispatch)
-          IO.puts(Ldd.HostCodec.encode!(resp))
+          IO.puts("LDD_JSON:" <> Ldd.HostCodec.encode!(resp))
         end
 
         loop(dispatch)
