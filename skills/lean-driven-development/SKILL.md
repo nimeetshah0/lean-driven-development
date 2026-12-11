@@ -130,7 +130,7 @@ Implement the pure TypeScript (`references/typescript-guide.md`) or Elixir (`ref
    ```bash
    ldd verify
    ```
-   `ldd verify` runs `ldd audit`, reflects the Lean types and literal constants, compiles a hidden temporary Lean runner in `formal/.lake/`, and streams 2,000+ auto-generated boundary + random inputs to both Lean and your TypeScript/Elixir function in parallel.
+   `ldd verify` runs `ldd audit`, reflects the Lean types plus integer and string literal constants, compiles a hidden temporary Lean runner in `formal/.lake/`, and streams 2,000+ auto-generated boundary + random inputs to both Lean and your host function (TypeScript/Elixir built in, or any language via `hostCommand` in `ldd.json`) in parallel.
 2. **Mandatory Mutation Check (on first adoption or new module creation):**
    - Deliberately inject 2–3 realistic bugs into the host pure function (flip `<` to `<=`, invert a boolean guard, remove a fallback).
    - Run `ldd verify` and confirm every mutant fails with a counterexample.

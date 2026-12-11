@@ -652,7 +652,28 @@ def build_int_pool(literals: List[int], non_negative: bool) -> List[int]:
     return sorted(vals)
 
 
-def boundary_values_for_type(schema: Dict[str, Any], int_pool: List[int], nat_pool: List[int]) -> List[Any]:
+def build_string_pool(string_literals: List[str]) -> Tuple[List[str], List[str]]:
+    exact = list(dict.fromkeys(string_literals))
+    variants: List[str] = []
+    seen: Set[str] = set()
+    for s in exact:
+        for cand in (s, s.upper(), s.lower(), f" {s} "):
+            if cand not in seen:
+                seen.add(cand)
+                variants.append(cand)
+    for default_s in ("", " ", "alice@example.com", "ALICE@EXAMPLE.COM", "sample"):
+        if default_s not in seen:
+            seen.add(default_s)
+            variants.append(default_s)
+    return exact, variants
+
+
+def boundary_values_for_type(
+    schema: Dict[str, Any],
+    int_pool: List[int],
+    nat_pool: List[int],
+    exact_strings: List[str],
+) -> List[Any]:
     kind = schema["kind"]
     if kind == "int":
         return int_pool[:8] if len(int_pool) > 8 else int_pool
@@ -661,17 +682,17 @@ def boundary_values_for_type(schema: Dict[str, Any], int_pool: List[int], nat_po
     if kind == "bool":
         return [False, True]
     if kind == "string":
-        return ["", " ", "alice@example.com", "VIP"]
+        return list(dict.fromkeys(exact_strings[:8] + ["", " ", "sample"]))
     if kind == "enum":
         return list(schema["ctors"])
     if kind == "option":
-        return [None] + boundary_values_for_type(schema["inner"], int_pool, nat_pool)[:3]
+        return [None] + boundary_values_for_type(schema["inner"], int_pool, nat_pool, exact_strings)[:4]
     if kind == "list":
-        inner_vals = boundary_values_for_type(schema["inner"], int_pool, nat_pool)
+        inner_vals = boundary_values_for_type(schema["inner"], int_pool, nat_pool, exact_strings)
         return [[], [inner_vals[0]], inner_vals[:2]]
     if kind == "struct":
         fields = schema["fields"]
-        per_field = [boundary_values_for_type(f["type"], int_pool, nat_pool) for f in fields]
+        per_field = [boundary_values_for_type(f["type"], int_pool, nat_pool, exact_strings) for f in fields]
         max_len = max((len(v) for v in per_field), default=1)
         out = []
         for idx in range(max_len):
@@ -683,7 +704,14 @@ def boundary_values_for_type(schema: Dict[str, Any], int_pool: List[int], nat_po
     return [None]
 
 
-def random_value_for_type(schema: Dict[str, Any], rng: random.Random, int_pool: List[int], nat_pool: List[int]) -> Any:
+def random_value_for_type(
+    schema: Dict[str, Any],
+    rng: random.Random,
+    int_pool: List[int],
+    nat_pool: List[int],
+    exact_strings: List[str],
+    string_pool: List[str],
+) -> Any:
     kind = schema["kind"]
     if kind == "int":
         if rng.random() < 0.8:
@@ -696,19 +724,24 @@ def random_value_for_type(schema: Dict[str, Any], rng: random.Random, int_pool: 
     if kind == "bool":
         return rng.random() < 0.5
     if kind == "string":
-        return rng.choice(["", " ", "  alice@example.com ", "ALICE@EXAMPLE.COM", "bob", "vip"])
+        if exact_strings and rng.random() < 0.5:
+            return rng.choice(exact_strings)
+        return rng.choice(string_pool)
     if kind == "enum":
         return rng.choice(schema["ctors"])
     if kind == "option":
         if rng.random() < 0.25:
             return None
-        return random_value_for_type(schema["inner"], rng, int_pool, nat_pool)
+        return random_value_for_type(schema["inner"], rng, int_pool, nat_pool, exact_strings, string_pool)
     if kind == "list":
         length = rng.choice([0, 1, 2, 3])
-        return [random_value_for_type(schema["inner"], rng, int_pool, nat_pool) for _ in range(length)]
+        return [
+            random_value_for_type(schema["inner"], rng, int_pool, nat_pool, exact_strings, string_pool)
+            for _ in range(length)
+        ]
     if kind == "struct":
         return {
-            f["name"]: random_value_for_type(f["type"], rng, int_pool, nat_pool)
+            f["name"]: random_value_for_type(f["type"], rng, int_pool, nat_pool, exact_strings, string_pool)
             for f in schema["fields"]
         }
     return None
@@ -717,19 +750,23 @@ def random_value_for_type(schema: Dict[str, Any], rng: random.Random, int_pool: 
 def generate_cases_for_fn(fn_schema: Dict[str, Any], count: int, seed: int) -> List[List[Any]]:
     rng = random.Random(seed)
     literals = fn_schema.get("literals", [])
+    str_literals = fn_schema.get("stringLiterals", [])
     int_pool = build_int_pool(literals, non_negative=False)
     nat_pool = build_int_pool(literals, non_negative=True)
+    exact_strings, string_pool = build_string_pool(str_literals)
     params = fn_schema.get("params", [])
 
     cases: List[List[Any]] = []
     if params:
-        per_param = [boundary_values_for_type(p["type"], int_pool, nat_pool) for p in params]
+        per_param = [boundary_values_for_type(p["type"], int_pool, nat_pool, exact_strings) for p in params]
         max_b = max(len(x) for x in per_param)
         for i in range(min(max_b, count)):
             cases.append([choices[i % len(choices)] for choices in per_param])
 
     while len(cases) < count:
-        cases.append([random_value_for_type(p["type"], rng, int_pool, nat_pool) for p in params])
+        cases.append(
+            [random_value_for_type(p["type"], rng, int_pool, nat_pool, exact_strings, string_pool) for p in params]
+        )
     return cases
 
 
@@ -883,6 +920,20 @@ def start_host_runner(cwd: Path, cfg: Dict[str, Any], reflection: Dict[str, Any]
     tmp_path = Path(tmp_name)
     tmp_path.write_text(json.dumps({"bindings": enriched_bindings}), encoding="utf-8")
 
+    host_cmd = cfg.get("hostCommand")
+    if host_cmd:
+        proc = subprocess.Popen(
+            host_cmd,
+            cwd=str(cwd),
+            env={**os.environ, "LDD_BINDINGS_FILE": str(tmp_path)},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            shell=True,
+        )
+        return proc, tmp_path, ""
+
     if lang == "typescript":
         node_bin = shutil.which("node") or str(Path.home() / ".asdf" / "shims" / "node")
         cmd = [node_bin, str(HOST_TS_SCRIPT), str(tmp_path)]
@@ -892,7 +943,7 @@ def start_host_runner(cwd: Path, cfg: Dict[str, Any], reflection: Dict[str, Any]
             return None, tmp_path, "`mix` binary not found in PATH."
         cmd = [mix_bin, "run", "--no-start", str(HOST_ELIXIR_SCRIPT), "--", str(tmp_path)]
     else:
-        return None, tmp_path, f"Unsupported lang '{lang}' in ldd.json."
+        return None, tmp_path, f"Unsupported lang '{lang}' in ldd.json (use 'typescript', 'elixir', or set 'hostCommand')."
 
     proc = subprocess.Popen(
         cmd,

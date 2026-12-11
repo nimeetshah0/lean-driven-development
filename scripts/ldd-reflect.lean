@@ -40,6 +40,7 @@ structure FunctionInfo where
   params : Array ParamInfo
   returnType : ReflectedType
   literals : Array Int
+  stringLiterals : Array String
   deriving ToJson
 
 structure ReflectReport where
@@ -109,15 +110,31 @@ private partial def collectExprLiterals (e : Expr) (acc : Array Int) : Array Int
   | .proj _ _ b => collectExprLiterals b acc
   | _ => acc
 
+private partial def collectExprStringLiterals (e : Expr) (acc : Array String) : Array String :=
+  match e with
+  | .lit (.strVal s) =>
+    if 0 < s.length && s.length <= 64 && !s.contains '\n' && !s.contains '\r' then
+      acc.push s
+    else
+      acc
+  | .app f a => collectExprStringLiterals a (collectExprStringLiterals f acc)
+  | .lam _ t b _ => collectExprStringLiterals b (collectExprStringLiterals t acc)
+  | .forallE _ t b _ => collectExprStringLiterals b (collectExprStringLiterals t acc)
+  | .letE _ t v b _ => collectExprStringLiterals b (collectExprStringLiterals v (collectExprStringLiterals t acc))
+  | .mdata _ b => collectExprStringLiterals b acc
+  | .proj _ _ b => collectExprStringLiterals b acc
+  | _ => acc
+
 private def isStdlibRoot (modName : Name) : Bool :=
   match modName.getRoot with
   | .str .anonymous root => ["Init", "Std", "Lean", "Lake", "Batteries"].contains root
   | _ => false
 
-private def collectLiteralsClosure (env : Environment) (rootFn : Name) : Array Int := Id.run do
+private def collectLiteralsClosure (env : Environment) (rootFn : Name) : Array Int × Array String := Id.run do
   let mut visited : NameSet := ∅
   let mut queue : List (Name × Nat) := [(rootFn, 0)]
   let mut lits : Array Int := #[]
+  let mut strLits : Array String := #[]
   while !queue.isEmpty do
     let (n, depth) := queue.head!
     queue := queue.tail!
@@ -135,14 +152,19 @@ private def collectLiteralsClosure (env : Environment) (rootFn : Name) : Array I
     if let some cinfo := env.find? n then
       if let some val := cinfo.value? then
         lits := collectExprLiterals val lits
+        strLits := collectExprStringLiterals val strLits
       for callee in cinfo.getUsedConstantsAsSet.toList do
         if !visited.contains callee then
           queue := queue ++ [(callee, depth + 1)]
-  let mut dedup : Array Int := #[]
+  let mut dedupInt : Array Int := #[]
   for x in lits do
-    if !dedup.contains x then
-      dedup := dedup.push x
-  return dedup.qsort (· < ·)
+    if !dedupInt.contains x then
+      dedupInt := dedupInt.push x
+  let mut dedupStr : Array String := #[]
+  for s in strLits do
+    if dedupStr.size < 50 && !dedupStr.contains s then
+      dedupStr := dedupStr.push s
+  return (dedupInt.qsort (· < ·), dedupStr.qsort (· < ·))
 
 private def reflectFunction (fnName : Name) : MetaM FunctionInfo := do
   let env ← getEnv
@@ -157,12 +179,13 @@ private def reflectFunction (fnName : Name) : MetaM FunctionInfo := do
         ps := ps.push { name := ldecl.userName.toString, type := rty }
     let rRet ← reflectExprType body
     return (ps, rRet)
-  let lits := collectLiteralsClosure env fnName
+  let (lits, strLits) := collectLiteralsClosure env fnName
   return {
     name := fnName.toString
     params := params
     returnType := retType
     literals := lits
+    stringLiterals := strLits
   }
 
 private def splitCsv (s : String) : List String :=

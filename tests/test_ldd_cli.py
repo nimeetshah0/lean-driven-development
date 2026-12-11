@@ -249,5 +249,118 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIn("MISMATCH", res_mut.stderr)
 
 
+    def test_string_literal_harvesting_catches_option_string_branch_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "promo_app"
+            (proj / "formal" / "Promo").mkdir(parents=True)
+            (proj / "src").mkdir(parents=True)
+            (proj / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (proj / "formal" / "lakefile.toml").write_text(
+                'name = "promo"\ndefaultTargets = ["Promo"]\n\n[[lean_lib]]\nname = "Promo"\nglobs = ["Promo.+"]\n',
+                encoding="utf-8",
+            )
+            (proj / "formal" / "Promo" / "PassRule.lean").write_text(
+                "namespace Promo.PassRule\n"
+                "structure PassInput where\n"
+                "  promoCode : Option String\n"
+                "  isActive : Bool\n"
+                "def allowPass (input : PassInput) : Bool :=\n"
+                "  if input.promoCode == some \"pass_24h\" then input.isActive else false\n"
+                "theorem pass_24h_requires_active (input : PassInput) :\n"
+                "    allowPass input = true -> input.isActive = true := by\n"
+                "  unfold allowPass\n"
+                "  split <;> simp_all\n"
+                "end Promo.PassRule\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "pass_rule.ts").write_text(
+                "export function allowPass(input) {\n"
+                "  if (input.promoCode === \"pass_24h\") return input.isActive;\n"
+                "  return false;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (proj / "ldd.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "formalDir": "formal",
+                        "lang": "typescript",
+                        "auditModules": ["Promo.PassRule"],
+                        "bindings": [
+                            {"lean": "Promo.PassRule.allowPass", "host": "src/pass_rule.ts#allowPass"}
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res_ok = run_cmd([str(LDD_BIN), "verify", "--cases", "150"], cwd=proj)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+            self.assertIn("bool(true=", res_ok.stdout)
+            self.assertNotIn("bool(true=0,", res_ok.stdout)
+
+            # Break only the harvested "pass_24h" branch in TypeScript
+            (proj / "src" / "pass_rule.ts").write_text(
+                "export function allowPass(input) {\n"
+                "  if (input.promoCode === \"pass_24h\") return false;\n"
+                "  return false;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res_mut = run_cmd([str(LDD_BIN), "verify", "--cases", "150"], cwd=proj)
+            self.assertNotEqual(res_mut.returncode, 0, "Expected harvested pass_24h mutation to be caught")
+            self.assertIn("pass_24h", res_mut.stderr)
+
+    def test_generic_host_command_python_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "py_host"
+            (proj / "formal" / "Calc").mkdir(parents=True)
+            (proj / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (proj / "formal" / "lakefile.toml").write_text(
+                'name = "calc"\ndefaultTargets = ["Calc"]\n\n[[lean_lib]]\nname = "Calc"\nglobs = ["Calc.+"]\n',
+                encoding="utf-8",
+            )
+            (proj / "formal" / "Calc" / "Double.lean").write_text(
+                "namespace Calc.Double\n"
+                "def doubleNonNeg (x : Int) : Int := if x < 0 then 0 else x * 2\n"
+                "theorem double_non_neg (x : Int) : 0 <= doubleNonNeg x := by\n"
+                "  unfold doubleNonNeg; split <;> omega\n"
+                "end Calc.Double\n",
+                encoding="utf-8",
+            )
+            (proj / "worker.py").write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    line = line.strip()\n"
+                "    if not line: continue\n"
+                "    req = json.loads(line)\n"
+                "    x = req['args'][0]\n"
+                "    res = 0 if x < 0 else x * 2\n"
+                "    print('LDD_JSON:' + json.dumps({'id': req['id'], 'ok': True, 'result': res}), flush=True)\n",
+                encoding="utf-8",
+            )
+            (proj / "ldd.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "formalDir": "formal",
+                        "hostCommand": "python3 worker.py",
+                        "auditModules": ["Calc.Double"],
+                        "bindings": [{"lean": "Calc.Double.doubleNonNeg", "host": "double_non_neg"}],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_cmd([str(LDD_BIN), "verify", "--cases", "100"], cwd=proj)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("100/100 cases", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
