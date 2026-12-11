@@ -36,7 +36,7 @@ Isolate pure logic in an I/O-free file (Functional Core / Imperative Shell), add
 ```json
 { "bindings": [{ "lean": "MyApp.Policy.decide", "host": "src/policy.ts#decide" }] }
 ```
-Run `ldd verify` until green (kernel-audits Lean and fuzzes 2,000+ boundary + random inputs against both Lean and host).
+Run `ldd verify` until green (kernel-audits Lean and runs output-guided evolutionary fuzzing across 2,000+ boundary, shared-ID, and mutated inputs against both Lean and host). If `ldd verify` reports uncovered or thin (`<1%`) coverage on a narrow precondition, add `"seedInputs": [...]` to that binding in `ldd.json`.
 
 ## Step 4: Mutation Check (New Bindings)
 

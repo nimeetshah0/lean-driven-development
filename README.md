@@ -10,7 +10,7 @@ Write **only** your pure Lean spec (`formal/*.lean`), your pure host function, a
 
 1. **Triage & Clarify (`SKILL.md`):** Decide if Lean is justified, then clarify boundaries, precedence, and invariants.
 2. **Pure Lean Spec & Non-Engineer Walkthrough (`ldd sample`):** Runs `lake build` + kernel audit (`ldd-audit.lean` checks axioms, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`/`opaque`), then evaluates boundary and custom `--input` scenarios through compiled Lean for plain-English sign-off.
-3. **Type-Driven Auto-Fuzzing (`ldd verify`):** Audits Lean, reflects parameter/return types plus integer and string literal constants (`ldd-reflect.lean`), generates a hidden temporary Lean runner in `formal/.lake/`, and streams 2,000+ fuzzed inputs to both Lean and your host function (built-in TypeScript `node` and Elixir `mix run --no-start`, or any language via `hostCommand`).
+3. **Output-Guided Auto-Fuzzing (`ldd verify`):** Audits Lean, reflects parameter/return types plus integer and string literal constants (`ldd-reflect.lean`), generates a hidden temporary Lean runner in `formal/.lake/`, and runs output-guided evolutionary fuzzing with per-case shared value pools across 2,000+ inputs against both Lean and your host function (built-in TypeScript `node` and Elixir `mix run --no-start`, or any language via `hostCommand`). Emits uncovered/thin-coverage warnings and supports optional `"seedInputs"` per binding in `ldd.json`.
 4. **Automated Mutation Check (`ldd verify --mutate`):** Tests host-code mutations in memory/temp copies without modifying your repo files.
 
 ## Harness Support Status

@@ -705,6 +705,27 @@ def boundary_values_for_type(
     return [None]
 
 
+def make_case_pools(
+    rng: random.Random,
+    int_pool: List[int],
+    nat_pool: List[int],
+    exact_strings: List[str],
+    string_pool: List[str],
+) -> Tuple[List[int], List[int], List[str]]:
+    local_strs: List[str] = []
+    if exact_strings:
+        local_strs.extend(rng.sample(exact_strings, min(2, len(exact_strings))))
+    rel_candidates = ["id_a", "id_b", "id_c"]
+    local_strs.extend(rng.sample(rel_candidates, 2))
+    if string_pool:
+        local_strs.append(rng.choice(string_pool))
+    local_strs = list(dict.fromkeys(local_strs))
+
+    local_ints = list(dict.fromkeys(rng.sample(int_pool, min(2, len(int_pool))) + [rng.choice([0, 1, 2, 5, 10])]))
+    local_nats = list(dict.fromkeys(rng.sample(nat_pool, min(2, len(nat_pool))) + [rng.choice([0, 1, 2, 5, 10])]))
+    return local_ints, local_nats, local_strs
+
+
 def random_value_for_type(
     schema: Dict[str, Any],
     rng: random.Random,
@@ -712,20 +733,32 @@ def random_value_for_type(
     nat_pool: List[int],
     exact_strings: List[str],
     string_pool: List[str],
+    local_ints: Optional[List[int]] = None,
+    local_nats: Optional[List[int]] = None,
+    local_strings: Optional[List[str]] = None,
 ) -> Any:
     kind = schema["kind"]
     if kind == "int":
-        if rng.random() < 0.8:
+        r = rng.random()
+        if local_ints and r < 0.35:
+            return rng.choice(local_ints)
+        if r < 0.80:
             return rng.choice(int_pool)
         return rng.randint(-100000, 100000)
     if kind == "nat":
-        if rng.random() < 0.8:
+        r = rng.random()
+        if local_nats and r < 0.35:
+            return rng.choice(local_nats)
+        if r < 0.80:
             return rng.choice(nat_pool)
         return rng.randint(0, 100000)
     if kind == "bool":
         return rng.random() < 0.5
     if kind == "string":
-        if exact_strings and rng.random() < 0.5:
+        r = rng.random()
+        if local_strings and r < 0.45:
+            return rng.choice(local_strings)
+        if exact_strings and r < 0.80:
             return rng.choice(exact_strings)
         return rng.choice(string_pool)
     if kind == "enum":
@@ -733,19 +766,243 @@ def random_value_for_type(
     if kind == "option":
         if rng.random() < 0.25:
             return None
-        return random_value_for_type(schema["inner"], rng, int_pool, nat_pool, exact_strings, string_pool)
+        return random_value_for_type(
+            schema["inner"], rng, int_pool, nat_pool, exact_strings, string_pool, local_ints, local_nats, local_strings
+        )
     if kind == "list":
-        length = rng.choice([0, 1, 2, 3])
+        length = rng.choices([0, 1, 2, 3, 4], weights=[10, 30, 30, 20, 10], k=1)[0]
         return [
-            random_value_for_type(schema["inner"], rng, int_pool, nat_pool, exact_strings, string_pool)
+            random_value_for_type(
+                schema["inner"], rng, int_pool, nat_pool, exact_strings, string_pool, local_ints, local_nats, local_strings
+            )
             for _ in range(length)
         ]
     if kind == "struct":
         return {
-            f["name"]: random_value_for_type(f["type"], rng, int_pool, nat_pool, exact_strings, string_pool)
+            f["name"]: random_value_for_type(
+                f["type"], rng, int_pool, nat_pool, exact_strings, string_pool, local_ints, local_nats, local_strings
+            )
             for f in schema["fields"]
         }
     return None
+
+
+def extract_outcome_signature(ret_schema: Dict[str, Any], val: Any, exact_strings: List[str]) -> Any:
+    kind = ret_schema["kind"]
+    if kind in {"bool", "enum"}:
+        return val
+    if kind == "option":
+        if val is None:
+            return ("none",)
+        return ("some", extract_outcome_signature(ret_schema["inner"], val, exact_strings))
+    if kind in {"int", "nat"}:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return "-" if val < 0 else ("0" if val == 0 else "+")
+        return None
+    if kind == "string":
+        if isinstance(val, str):
+            if val in exact_strings:
+                return val
+            return "empty" if val == "" else "nonempty"
+        return None
+    if kind == "list":
+        if not isinstance(val, list):
+            return None
+        len_bucket = min(len(val), 2)
+        inner = ret_schema["inner"]
+        if inner["kind"] in {"bool", "enum", "option", "struct"}:
+            item_sigs = list(dict.fromkeys(extract_outcome_signature(inner, x, exact_strings) for x in val[:4]))
+            return (len_bucket, tuple(sorted(item_sigs, key=repr)))
+        return len_bucket
+    if kind == "struct":
+        if not isinstance(val, dict):
+            return None
+        return tuple(
+            (f["name"], extract_outcome_signature(f["type"], val.get(f["name"]), exact_strings))
+            for f in ret_schema["fields"]
+        )
+    return None
+
+
+def collect_snapshot_values(val: Any) -> Tuple[List[int], List[int], List[str]]:
+    ints: List[int] = []
+    nats: List[int] = []
+    strs: List[str] = []
+
+    def walk(x: Any) -> None:
+        if isinstance(x, bool) or x is None:
+            return
+        if isinstance(x, int):
+            if x not in ints:
+                ints.append(x)
+            if x >= 0 and x not in nats:
+                nats.append(x)
+        elif isinstance(x, str):
+            if x not in strs:
+                strs.append(x)
+        elif isinstance(x, list):
+            for item in x:
+                walk(item)
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+
+    walk(val)
+    return ints, nats, strs
+
+
+def mutate_value_for_type(
+    val: Any,
+    schema: Dict[str, Any],
+    rng: random.Random,
+    int_pool: List[int],
+    nat_pool: List[int],
+    exact_strings: List[str],
+    string_pool: List[str],
+    snap_ints: List[int],
+    snap_nats: List[int],
+    snap_strs: List[str],
+) -> Any:
+    kind = schema["kind"]
+    if kind == "bool":
+        return not bool(val)
+    if kind == "enum":
+        ctors = schema["ctors"]
+        others = [c for c in ctors if c != val]
+        return rng.choice(others) if others else rng.choice(ctors)
+    if kind == "int":
+        cur = val if isinstance(val, int) and not isinstance(val, bool) else 0
+        r = rng.random()
+        if r < 0.45:
+            return cur + rng.choice([-2, -1, 1, 2])
+        if r < 0.80:
+            return rng.choice(int_pool)
+        return rng.choice(snap_ints) if snap_ints else rng.choice(int_pool)
+    if kind == "nat":
+        cur = val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
+        r = rng.random()
+        if r < 0.45:
+            return max(0, cur + rng.choice([-2, -1, 1, 2]))
+        if r < 0.80:
+            return rng.choice(nat_pool)
+        return rng.choice(snap_nats) if snap_nats else rng.choice(nat_pool)
+    if kind == "string":
+        cur = val if isinstance(val, str) else ""
+        r = rng.random()
+        if snap_strs and r < 0.40:
+            return rng.choice(snap_strs)
+        if r < 0.85:
+            if exact_strings and rng.random() < 0.5:
+                return rng.choice(exact_strings)
+            return rng.choice(string_pool)
+        return rng.choice([cur.upper(), cur.lower(), f" {cur} ", ""])
+    if kind == "option":
+        if val is None:
+            return random_value_for_type(
+                schema["inner"], rng, int_pool, nat_pool, exact_strings, string_pool, snap_ints, snap_nats, snap_strs
+            )
+        if rng.random() < 0.25:
+            return None
+        return mutate_value_for_type(
+            val, schema["inner"], rng, int_pool, nat_pool, exact_strings, string_pool, snap_ints, snap_nats, snap_strs
+        )
+    if kind == "list":
+        cur_list = list(val) if isinstance(val, list) else []
+        inner = schema["inner"]
+        if not cur_list:
+            return [
+                random_value_for_type(
+                    inner, rng, int_pool, nat_pool, exact_strings, string_pool, snap_ints, snap_nats, snap_strs
+                )
+            ]
+        r = rng.random()
+        if r < 0.60:
+            idx = rng.randrange(len(cur_list))
+            cur_list[idx] = mutate_value_for_type(
+                cur_list[idx], inner, rng, int_pool, nat_pool, exact_strings, string_pool, snap_ints, snap_nats, snap_strs
+            )
+            return cur_list
+        if r < 0.75 and len(cur_list) < 5:
+            pos = rng.randint(0, len(cur_list))
+            new_item = random_value_for_type(
+                inner, rng, int_pool, nat_pool, exact_strings, string_pool, snap_ints, snap_nats, snap_strs
+            )
+            cur_list.insert(pos, new_item)
+            return cur_list
+        if r < 0.90:
+            idx = rng.randrange(len(cur_list))
+            cur_list.pop(idx)
+            return cur_list
+        if len(cur_list) >= 2:
+            i, j = rng.sample(range(len(cur_list)), 2)
+            cur_list[i], cur_list[j] = cur_list[j], cur_list[i]
+            return cur_list
+        cur_list[0] = mutate_value_for_type(
+            cur_list[0], inner, rng, int_pool, nat_pool, exact_strings, string_pool, snap_ints, snap_nats, snap_strs
+        )
+        return cur_list
+    if kind == "struct":
+        fields = schema["fields"]
+        cur_obj = dict(val) if isinstance(val, dict) else {}
+        if not fields:
+            return cur_obj
+        k = 2 if (len(fields) >= 2 and rng.random() < 0.25) else 1
+        for f in rng.sample(fields, k):
+            fn = f["name"]
+            cur_obj[fn] = mutate_value_for_type(
+                cur_obj.get(fn), f["type"], rng, int_pool, nat_pool, exact_strings, string_pool, snap_ints, snap_nats, snap_strs
+            )
+        return cur_obj
+    return val
+
+
+def mutate_args(
+    args: List[Any],
+    params: List[Dict[str, Any]],
+    rng: random.Random,
+    int_pool: List[int],
+    nat_pool: List[int],
+    exact_strings: List[str],
+    string_pool: List[str],
+) -> List[Any]:
+    if not params:
+        return []
+    snap_ints, snap_nats, snap_strs = collect_snapshot_values(args)
+    out = list(args)
+    k = 2 if (len(params) > 1 and rng.random() < 0.25) else 1
+    for idx in rng.sample(range(len(params)), k):
+        out[idx] = mutate_value_for_type(
+            out[idx],
+            params[idx]["type"],
+            rng,
+            int_pool,
+            nat_pool,
+            exact_strings,
+            string_pool,
+            snap_ints,
+            snap_nats,
+            snap_strs,
+        )
+    return out
+
+
+def normalize_seed_inputs(binding: Optional[Dict[str, Any]], params: List[Dict[str, Any]]) -> Tuple[List[List[Any]], Optional[str]]:
+    if not binding:
+        return [], None
+    raw_seeds = binding.get("seedInputs") or []
+    if not isinstance(raw_seeds, list):
+        return [], f"seedInputs for {binding.get('lean')} must be a JSON array."
+    if not params:
+        return [], None
+    normalized: List[List[Any]] = []
+    for item in raw_seeds:
+        if len(params) == 1:
+            normalized.append([item])
+        elif isinstance(item, list) and len(item) == len(params):
+            normalized.append(list(item))
+        else:
+            return [], f"seedInputs entry for {binding.get('lean')} (arity {len(params)}) must be a JSON array of {len(params)} args."
+    return normalized, None
 
 
 def generate_cases_for_fn(fn_schema: Dict[str, Any], count: int, seed: int) -> List[List[Any]]:
@@ -765,8 +1022,12 @@ def generate_cases_for_fn(fn_schema: Dict[str, Any], count: int, seed: int) -> L
             cases.append([choices[i % len(choices)] for choices in per_param])
 
     while len(cases) < count:
+        li, ln, ls = make_case_pools(rng, int_pool, nat_pool, exact_strings, string_pool)
         cases.append(
-            [random_value_for_type(p["type"], rng, int_pool, nat_pool, exact_strings, string_pool) for p in params]
+            [
+                random_value_for_type(p["type"], rng, int_pool, nat_pool, exact_strings, string_pool, li, ln, ls)
+                for p in params
+            ]
         )
     return cases
 
@@ -791,34 +1052,55 @@ def summarize_return_coverage(ret_schema: Dict[str, Any], results: List[Any]) ->
             elif ft["kind"] == "enum":
                 counts = {c: sum(1 for r in results if isinstance(r, dict) and r.get(fn) == c) for c in ft["ctors"]}
                 notes.append(f"{fn}(" + ", ".join(f"{k}={v}" for k, v in counts.items()) + ")")
+            elif ft["kind"] == "option":
+                inner = ft["inner"]
+                none_cnt = sum(1 for r in results if isinstance(r, dict) and r.get(fn) is None)
+                if inner["kind"] == "enum":
+                    counts = {c: sum(1 for r in results if isinstance(r, dict) and r.get(fn) == c) for c in inner["ctors"]}
+                    notes.append(f"{fn}(none={none_cnt}, " + ", ".join(f"{k}={v}" for k, v in counts.items()) + ")")
+                else:
+                    some_cnt = len(results) - none_cnt
+                    notes.append(f"{fn}(none={none_cnt}, some={some_cnt})")
     return notes
 
 
-def find_uncovered_variants(ret_schema: Dict[str, Any], results: List[Any]) -> List[str]:
+def find_coverage_warnings(ret_schema: Dict[str, Any], results: List[Any]) -> Tuple[List[str], List[str]]:
     uncovered: List[str] = []
+    thin: List[str] = []
+    thin_thresh = max(5, len(results) // 100)
+
+    def check_bucket(label: str, count: int) -> None:
+        if count == 0:
+            uncovered.append(label)
+        elif count < thin_thresh:
+            thin.append(f"{label} ({count}/{len(results)})")
+
     if ret_schema["kind"] == "bool":
-        if sum(1 for r in results if r is True) == 0:
-            uncovered.append("true")
-        if sum(1 for r in results if r is False) == 0:
-            uncovered.append("false")
+        check_bucket("true", sum(1 for r in results if r is True))
+        check_bucket("false", sum(1 for r in results if r is False))
     elif ret_schema["kind"] == "enum":
         for c in ret_schema["ctors"]:
-            if sum(1 for r in results if r == c) == 0:
-                uncovered.append(c)
+            check_bucket(c, sum(1 for r in results if r == c))
     elif ret_schema["kind"] == "struct":
         for f in ret_schema["fields"]:
             fn = f["name"]
             ft = f["type"]
             if ft["kind"] == "bool":
-                if sum(1 for r in results if isinstance(r, dict) and r.get(fn) is True) == 0:
-                    uncovered.append(f"{fn}=true")
-                if sum(1 for r in results if isinstance(r, dict) and r.get(fn) is False) == 0:
-                    uncovered.append(f"{fn}=false")
+                check_bucket(f"{fn}=true", sum(1 for r in results if isinstance(r, dict) and r.get(fn) is True))
+                check_bucket(f"{fn}=false", sum(1 for r in results if isinstance(r, dict) and r.get(fn) is False))
             elif ft["kind"] == "enum":
                 for c in ft["ctors"]:
-                    if sum(1 for r in results if isinstance(r, dict) and r.get(fn) == c) == 0:
-                        uncovered.append(f"{fn}={c}")
-    return uncovered
+                    check_bucket(f"{fn}={c}", sum(1 for r in results if isinstance(r, dict) and r.get(fn) == c))
+            elif ft["kind"] == "option":
+                inner = ft["inner"]
+                none_cnt = sum(1 for r in results if isinstance(r, dict) and r.get(fn) is None)
+                check_bucket(f"{fn}=none", none_cnt)
+                if inner["kind"] == "enum":
+                    for c in inner["ctors"]:
+                        check_bucket(f"{fn}={c}", sum(1 for r in results if isinstance(r, dict) and r.get(fn) == c))
+                else:
+                    check_bucket(f"{fn}=some", len(results) - none_cnt)
+    return uncovered, thin
 
 
 def cmd_sample(args: argparse.Namespace) -> int:
@@ -1488,67 +1770,161 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
         assert lean_proc.stdin is not None and lean_proc.stdout is not None
         assert host_proc.stdin is not None and host_proc.stdout is not None
 
+        binding_by_lean = {b["lean"]: b for b in (cfg.get("bindings") or []) if b.get("lean")}
         total_checked = 0
         baseline_cases: Dict[str, List[Tuple[List[Any], Any]]] = {}
         for fn_schema in reflection["functions"]:
             fname = fn_schema["name"]
-            all_cases = generate_cases_for_fn(fn_schema, args.cases, args.seed)
-            indices = [args.case - 1] if args.case is not None else list(range(len(all_cases)))
-            results: List[Any] = []
-            fn_baseline: List[Tuple[List[Any], Any]] = []
+            params = fn_schema.get("params", [])
+            ret_schema = fn_schema["returnType"]
+            literals = fn_schema.get("literals", [])
+            str_literals = fn_schema.get("stringLiterals", [])
+            int_pool = build_int_pool(literals, non_negative=False)
+            nat_pool = build_int_pool(literals, non_negative=True)
+            exact_strings, string_pool = build_string_pool(str_literals)
 
-            for idx in indices:
-                if idx < 0 or idx >= len(all_cases):
-                    return fail(f"--case {args.case} out of range (1..{len(all_cases)})")
-                case_args = all_cases[idx]
-                case_num = idx + 1
+            if args.case is not None and (args.case < 1 or args.case > args.cases):
+                return fail(f"--case {args.case} out of range (1..{args.cases})")
+
+            seed_cases, seed_err = normalize_seed_inputs(binding_by_lean.get(fname), params)
+            if seed_err:
+                return fail(seed_err)
+
+            boundary_cases: List[List[Any]] = []
+            if params:
+                per_param = [boundary_values_for_type(p["type"], int_pool, nat_pool, exact_strings) for p in params]
+                max_b = max(len(x) for x in per_param)
+                for i in range(max_b):
+                    boundary_cases.append([choices[i % len(choices)] for choices in per_param])
+
+            initial_cases = (seed_cases + boundary_cases)[: args.cases]
+            explore_end = max(len(initial_cases), min(args.cases, max(64, args.cases // 4)))
+            target_end = args.case if args.case is not None else args.cases
+
+            rng = random.Random(args.seed)
+            corpus: Dict[Any, List[List[Any]]] = {}
+            corpus_pairs: Dict[Any, List[Tuple[List[Any], Any]]] = {}
+            bucket_counts: Dict[Any, int] = {}
+            bucket_attempts: Dict[Any, int] = {}
+            results: List[Any] = []
+            initial_pairs: List[Tuple[List[Any], Any]] = []
+            all_pairs: List[Tuple[List[Any], Any]] = []
+            checked_for_fn = 0
+
+            for case_num in range(1, target_end + 1):
+                if case_num <= len(initial_cases):
+                    case_args = initial_cases[case_num - 1]
+                elif case_num <= explore_end or not corpus or rng.random() >= 0.80:
+                    li, ln, ls = make_case_pools(rng, int_pool, nat_pool, exact_strings, string_pool)
+                    case_args = [
+                        random_value_for_type(p["type"], rng, int_pool, nat_pool, exact_strings, string_pool, li, ln, ls)
+                        for p in params
+                    ]
+                else:
+                    buckets = list(corpus.keys())
+                    weights = [
+                        1.0 / ((bucket_counts[b] + 1.0) * (1.0 + 0.25 * bucket_attempts.get(b, 0)))
+                        for b in buckets
+                    ]
+                    chosen_bucket = rng.choices(buckets, weights=weights, k=1)[0]
+                    bucket_attempts[chosen_bucket] = bucket_attempts.get(chosen_bucket, 0) + 1
+                    parent_args = rng.choice(corpus[chosen_bucket])
+                    case_args = mutate_args(
+                        parent_args, params, rng, int_pool, nat_pool, exact_strings, string_pool
+                    )
+
                 req = {"id": case_num, "fn": fname, "args": case_args}
                 req_line = json.dumps(req) + "\n"
+                send_to_host = args.case is None or case_num == args.case
 
                 lean_proc.stdin.write(req_line)
                 lean_proc.stdin.flush()
-                host_proc.stdin.write(req_line)
-                host_proc.stdin.flush()
+                if send_to_host:
+                    host_proc.stdin.write(req_line)
+                    host_proc.stdin.flush()
 
                 lean_line = lean_proc.stdout.readline()
                 if not lean_line:
                     err_s = lean_proc.stderr.read() if lean_proc.stderr else ""
                     return fail(f"Lean runner exited unexpectedly at {fname} case #{case_num}: {err_s}")
 
-                host_resp, host_read_err = read_host_json_line(host_proc, f"{fname} case #{case_num}")
-                if host_resp is None:
-                    return fail(host_read_err)
-
                 lean_resp = json.loads(lean_line)
-
                 if lean_resp.get("id") != case_num or not lean_resp.get("ok"):
                     return fail(f"Lean error on {fname} case #{case_num}: {lean_resp}")
-                if host_resp.get("id") != case_num or not host_resp.get("ok"):
-                    return fail(f"Host error on {fname} case #{case_num}: {host_resp}")
-
                 lean_val = lean_resp["result"]
-                host_val = host_resp["result"]
-                if lean_val != host_val:
-                    print(f"ldd: MISMATCH in {fname} (seed={args.seed}, case={case_num})", file=sys.stderr)
-                    print(f"  input: {json.dumps(case_args)}", file=sys.stderr)
-                    print(f"  lean:  {json.dumps(lean_val)}", file=sys.stderr)
-                    print(f"  host:  {json.dumps(host_val)}", file=sys.stderr)
-                    print(f"  replay: ldd verify --seed {args.seed} --case {case_num}", file=sys.stderr)
-                    return 1
 
-                results.append(lean_val)
-                if args.mutate and len(fn_baseline) < 400:
-                    fn_baseline.append((case_args, lean_val))
-                total_checked += 1
+                if send_to_host:
+                    host_resp, host_read_err = read_host_json_line(host_proc, f"{fname} case #{case_num}")
+                    if host_resp is None:
+                        return fail(host_read_err)
+                    if host_resp.get("id") != case_num or not host_resp.get("ok"):
+                        return fail(f"Host error on {fname} case #{case_num}: {host_resp}")
 
-            baseline_cases[fname] = fn_baseline
-            cov = summarize_return_coverage(fn_schema["returnType"], results)
+                    host_val = host_resp["result"]
+                    if lean_val != host_val:
+                        print(f"ldd: MISMATCH in {fname} (seed={args.seed}, case={case_num})", file=sys.stderr)
+                        print(f"  input: {json.dumps(case_args)}", file=sys.stderr)
+                        print(f"  lean:  {json.dumps(lean_val)}", file=sys.stderr)
+                        print(f"  host:  {json.dumps(host_val)}", file=sys.stderr)
+                        print(f"  replay: ldd verify --cases {args.cases} --seed {args.seed} --case {case_num}", file=sys.stderr)
+                        return 1
+
+                    results.append(lean_val)
+                    checked_for_fn += 1
+                    total_checked += 1
+
+                sig = extract_outcome_signature(ret_schema, lean_val, exact_strings)
+                bucket_counts[sig] = bucket_counts.get(sig, 0) + 1
+                if sig not in corpus:
+                    corpus[sig] = []
+                    corpus_pairs[sig] = []
+                if len(corpus[sig]) < 16:
+                    corpus[sig].append(case_args)
+                    corpus_pairs[sig].append((case_args, lean_val))
+
+                if args.mutate and send_to_host:
+                    if case_num <= len(initial_cases):
+                        initial_pairs.append((case_args, lean_val))
+                    elif len(all_pairs) < 400:
+                        all_pairs.append((case_args, lean_val))
+
+            if args.mutate:
+                fn_baseline: List[Tuple[List[Any], Any]] = []
+                seen_baseline: Set[str] = set()
+
+                def add_baseline(pair: Tuple[List[Any], Any]) -> None:
+                    if len(fn_baseline) >= 400:
+                        return
+                    key = json.dumps(pair[0], sort_keys=True)
+                    if key not in seen_baseline:
+                        seen_baseline.add(key)
+                        fn_baseline.append(pair)
+
+                for pair in initial_pairs:
+                    add_baseline(pair)
+                max_bucket_len = max((len(v) for v in corpus_pairs.values()), default=0)
+                for b_idx in range(max_bucket_len):
+                    if len(fn_baseline) >= 400:
+                        break
+                    for b_key in corpus_pairs:
+                        if b_idx < len(corpus_pairs[b_key]):
+                            add_baseline(corpus_pairs[b_key][b_idx])
+                for pair in all_pairs:
+                    add_baseline(pair)
+                baseline_cases[fname] = fn_baseline
+
+            cov = summarize_return_coverage(ret_schema, results)
             cov_str = f" [{'; '.join(cov)}]" if cov else ""
-            print(f"✓ Auto-fuzz parity passed: {fname} ({len(indices)}/{len(indices)} cases, seed={args.seed}){cov_str}")
-            if args.case is None and args.cases >= 20:
-                uncovered = find_uncovered_variants(fn_schema["returnType"], results)
+            print(
+                f"✓ Auto-fuzz parity passed: {fname} ({checked_for_fn}/{checked_for_fn} cases, "
+                f"seed={args.seed}, {len(corpus)} buckets){cov_str}"
+            )
+            if args.case is None and args.cases >= 50:
+                uncovered, thin = find_coverage_warnings(ret_schema, results)
                 if uncovered:
                     print(f"[WARN] Uncovered return variant(s) in {fname}: {', '.join(uncovered)}")
+                if thin:
+                    print(f"[WARN] Thin coverage (<1%) in {fname}: {', '.join(thin)} (consider adding \"seedInputs\" in ldd.json)")
 
         print(f"All LDD auto-fuzz checks passed ({total_checked} total evaluations).")
 

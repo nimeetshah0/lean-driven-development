@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -48,11 +49,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.3.2", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.4.0", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.3.2", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.4.0", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -537,6 +538,185 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIn("[ERROR]", res.stdout)
             self.assertNotIn("[KILLED]", res.stdout)
             self.assertEqual(worker_path.read_text(encoding="utf-8"), worker_src)
+
+    def test_evolutionary_fuzzer_and_shared_ids_boost_deep_guard_cascade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "router_app"
+            (proj / "formal" / "Router").mkdir(parents=True)
+            (proj / "src").mkdir(parents=True)
+            (proj / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (proj / "formal" / "lakefile.toml").write_text(
+                'name = "router"\ndefaultTargets = ["Router"]\n\n[[lean_lib]]\nname = "Router"\nglobs = ["Router.+"]\n',
+                encoding="utf-8",
+            )
+            (proj / "formal" / "Router" / "Decide.lean").write_text(
+                "namespace Router.Decide\n"
+                "inductive Region where | na | eu | au\n"
+                "  deriving BEq, DecidableEq\n"
+                "inductive Action where | skip | assign\n"
+                "inductive AssignMode where | standard | newBusinessRotation\n"
+                "structure Book where\n"
+                "  id : String\n"
+                "  openSlots : Nat\n"
+                "  isNewBusiness : Bool\n"
+                "structure Snapshot where\n"
+                "  region : Region\n"
+                "  locked : Bool\n"
+                "  isNewBusiness : Bool\n"
+                "  targetBookId : String\n"
+                "  books : List Book\n"
+                "structure Decision where\n"
+                "  action : Action\n"
+                "  mode : Option AssignMode\n"
+                "private def findBook (tid : String) : List Book -> Option Book\n"
+                "  | [] => none\n"
+                "  | b :: bs => if b.id == tid && b.openSlots > 0 then some b else findBook tid bs\n"
+                "def decide (s : Snapshot) : Decision :=\n"
+                "  if s.region = .au then\n"
+                "    { action := .skip, mode := none }\n"
+                "  else if s.locked then\n"
+                "    { action := .skip, mode := none }\n"
+                "  else\n"
+                "    match findBook s.targetBookId s.books with\n"
+                "    | none => { action := .skip, mode := none }\n"
+                "    | some b =>\n"
+                "      if s.isNewBusiness && b.isNewBusiness then\n"
+                "        { action := .assign, mode := some .newBusinessRotation }\n"
+                "      else\n"
+                "        { action := .assign, mode := some .standard }\n"
+                "theorem au_always_skips (s : Snapshot) :\n"
+                "    s.region = .au -> (decide s).action = .skip := by\n"
+                "  intro h; simp [decide, h]\n"
+                "end Router.Decide\n",
+                encoding="utf-8",
+            )
+            ts_src = (
+                "export function decide(s) {\n"
+                "  if (s.region === 'au' || s.locked) {\n"
+                "    return { action: 'skip', mode: null };\n"
+                "  }\n"
+                "  const book = s.books.find((b) => b.id === s.targetBookId && b.openSlots > 0);\n"
+                "  if (!book) {\n"
+                "    return { action: 'skip', mode: null };\n"
+                "  }\n"
+                "  if (s.isNewBusiness && book.isNewBusiness) {\n"
+                "    return { action: 'assign', mode: 'newBusinessRotation' };\n"
+                "  }\n"
+                "  return { action: 'assign', mode: 'standard' };\n"
+                "}\n"
+            )
+            ts_path = proj / "src" / "decide.ts"
+            ts_path.write_text(ts_src, encoding="utf-8")
+            (proj / "ldd.json").write_text(
+                json.dumps(
+                    {
+                        "bindings": [
+                            {"lean": "Router.Decide.decide", "host": "src/decide.ts#decide"}
+                        ]
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_cmd([str(LDD_BIN), "verify", "--cases", "1000"], cwd=proj)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            m_assign = re.search(r"action\(skip=\d+, assign=(\d+)\)", res.stdout)
+            m_nbr = re.search(r"newBusinessRotation=(\d+)", res.stdout)
+            self.assertIsNotNone(m_assign, res.stdout)
+            self.assertIsNotNone(m_nbr, res.stdout)
+            self.assertGreaterEqual(int(m_assign.group(1)), 100, res.stdout)
+            self.assertGreaterEqual(int(m_nbr.group(1)), 30, res.stdout)
+
+            # Inject a bug ONLY inside the deep newBusinessRotation branch and verify deterministic --case replay
+            ts_path.write_text(ts_src.replace("'newBusinessRotation'", "'standard'"), encoding="utf-8")
+            res_bug = run_cmd([str(LDD_BIN), "verify", "--cases", "600"], cwd=proj)
+            self.assertNotEqual(res_bug.returncode, 0, "Expected bug in deep newBusinessRotation branch to be caught")
+            self.assertIn("MISMATCH", res_bug.stderr)
+            m_replay = re.search(r"ldd verify --cases (\d+) --seed (\d+) --case (\d+)", res_bug.stderr)
+            self.assertIsNotNone(m_replay, res_bug.stderr)
+            res_replay = run_cmd(
+                [
+                    str(LDD_BIN),
+                    "verify",
+                    "--cases",
+                    m_replay.group(1),
+                    "--seed",
+                    m_replay.group(2),
+                    "--case",
+                    m_replay.group(3),
+                ],
+                cwd=proj,
+            )
+            self.assertNotEqual(res_replay.returncode, 0)
+            self.assertIn("MISMATCH", res_replay.stderr)
+
+    def test_seed_inputs_and_thin_coverage_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "narrow_app"
+            (proj / "formal" / "Narrow").mkdir(parents=True)
+            (proj / "src").mkdir(parents=True)
+            (proj / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (proj / "formal" / "lakefile.toml").write_text(
+                'name = "narrow"\ndefaultTargets = ["Narrow"]\n\n[[lean_lib]]\nname = "Narrow"\nglobs = ["Narrow.+"]\n',
+                encoding="utf-8",
+            )
+            (proj / "formal" / "Narrow" / "Gate.lean").write_text(
+                "namespace Narrow.Gate\n"
+                "structure GateInput where\n"
+                "  a : Int\n"
+                "  b : Int\n"
+                "  enabled : Bool\n"
+                "def allow (x : GateInput) : Bool :=\n"
+                "  x.enabled && (x.a + x.b == 1337) && (x.a > 500)\n"
+                "theorem disabled_never_allows (x : GateInput) :\n"
+                "    x.enabled = false -> allow x = false := by\n"
+                "  intro h; simp [allow, h]\n"
+                "end Narrow.Gate\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "gate.ts").write_text(
+                "export function allow(x) {\n"
+                "  return Boolean(x.enabled && x.a + x.b === 1337 && x.a > 500);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (proj / "ldd.json").write_text(
+                json.dumps(
+                    {"bindings": [{"lean": "Narrow.Gate.allow", "host": "src/gate.ts#allow"}]},
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Without seedInputs, narrow branch triggers uncovered warning
+            res_no_seed = run_cmd([str(LDD_BIN), "verify", "--cases", "200"], cwd=proj)
+            self.assertEqual(res_no_seed.returncode, 0, res_no_seed.stderr + res_no_seed.stdout)
+            self.assertIn("[WARN] Uncovered return variant(s)", res_no_seed.stdout)
+
+            # With seedInputs, narrow branch is exercised & --mutate kills bugs inside it
+            (proj / "ldd.json").write_text(
+                json.dumps(
+                    {
+                        "bindings": [
+                            {
+                                "lean": "Narrow.Gate.allow",
+                                "host": "src/gate.ts#allow",
+                                "seedInputs": [{"a": 600, "b": 737, "enabled": True}],
+                            }
+                        ]
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_seeded = run_cmd([str(LDD_BIN), "verify", "--cases", "200", "--mutate"], cwd=proj)
+            self.assertEqual(res_seeded.returncode, 0, res_seeded.stderr + res_seeded.stdout)
+            self.assertNotIn("[WARN] Uncovered return variant(s)", res_seeded.stdout)
+            self.assertIn("[KILLED]", res_seeded.stdout)
 
 
 if __name__ == "__main__":
