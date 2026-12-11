@@ -788,12 +788,35 @@ def cmd_sample(args: argparse.Namespace) -> int:
     )
     assert proc.stdin is not None and proc.stdout is not None
 
+    custom_inputs: List[Any] = []
+    for raw_inp in (args.input or []):
+        try:
+            custom_inputs.append(json.loads(raw_inp))
+        except json.JSONDecodeError as exc:
+            proc.kill()
+            return fail(f"Invalid JSON passed to --input: {exc}")
+
     req_id = 0
-    rows: List[Tuple[int, str, str, str]] = []
+    records: List[Dict[str, Any]] = []
     for fn_schema in reflection["functions"]:
         if args.fn and fn_schema["name"] != args.fn:
             continue
-        cases = generate_cases_for_fn(fn_schema, args.count, args.seed)
+        param_count = len(fn_schema.get("params", []))
+        if custom_inputs:
+            cases = []
+            for item in custom_inputs:
+                if param_count == 1:
+                    cases.append([item])
+                elif isinstance(item, list) and len(item) == param_count:
+                    cases.append(item)
+                else:
+                    proc.kill()
+                    return fail(
+                        f"--input for {fn_schema['name']} (arity {param_count}) must be a JSON array of {param_count} args."
+                    )
+        else:
+            cases = generate_cases_for_fn(fn_schema, args.count, args.seed)
+
         for case_args in cases:
             req_id += 1
             req = {"id": req_id, "fn": fn_schema["name"], "args": case_args}
@@ -808,17 +831,29 @@ def cmd_sample(args: argparse.Namespace) -> int:
             if not resp.get("ok"):
                 proc.kill()
                 return fail(f"Lean runner error: {resp.get('error')}")
-            inp_str = json.dumps(case_args[0] if len(case_args) == 1 else case_args, separators=(",", ":"))
-            out_str = json.dumps(resp["result"], separators=(",", ":"))
-            rows.append((req_id, fn_schema["name"], inp_str, out_str))
+            inp_val = case_args[0] if len(case_args) == 1 else case_args
+            records.append(
+                {
+                    "index": req_id,
+                    "fn": fn_schema["name"],
+                    "input": inp_val,
+                    "output": resp["result"],
+                }
+            )
 
     proc.stdin.close()
     proc.wait()
 
-    print("| # | Function | Input | Lean Output |")
-    print("| --- | --- | --- | --- |")
-    for idx, fname, inp_s, out_s in rows:
-        print(f"| {idx} | `{fname}` | `{inp_s}` | `{out_s}` |")
+    if args.json:
+        print(json.dumps(records, indent=2))
+        return 0
+
+    for rec in records:
+        inp_s = json.dumps(rec["input"], separators=(",", ":"))
+        out_s = json.dumps(rec["output"], separators=(",", ":"))
+        print(f"Scenario #{rec['index']} ({rec['fn']})")
+        print(f"  Input:  {inp_s}")
+        print(f"  Output: {out_s}")
     return 0
 
 
@@ -1110,10 +1145,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--json", action="store_true")
     p_audit.set_defaults(func=cmd_audit)
 
-    p_sample = sub.add_parser("sample", help="Auto-generate boundary inputs and print Lean outputs for sign-off")
+    p_sample = sub.add_parser("sample", help="Evaluate Lean spec on boundary or --input scenarios for sign-off")
     p_sample.add_argument("--count", type=int, default=8)
     p_sample.add_argument("--seed", type=int, default=20261211)
     p_sample.add_argument("--fn", default=None)
+    p_sample.add_argument("--input", action="append", default=None, help="JSON input value (repeatable)")
+    p_sample.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_sample.set_defaults(func=cmd_sample)
 
     p_verify = sub.add_parser("verify", help="Run kernel audit and type-driven differential auto-fuzzing")

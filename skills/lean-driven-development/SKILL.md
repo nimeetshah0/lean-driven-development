@@ -83,16 +83,31 @@ Isolate a **Functional Core / Imperative Shell**:
 
 ---
 
-## Step 3: Auto-Sampled Sanity Check (`ldd sample`)
+## Step 3: Plain-English Scenario Walkthrough (`ldd sample` — HUMAN GATE)
 
-Before writing any TypeScript or Elixir code, run:
-```bash
-ldd sample
-```
-`ldd sample` automatically inspects your Lean function's parameter types and scraped constants, generates ~8–10 boundary inputs, runs Lean on them, and prints an `Input | Lean Output` table.
+Before writing any TypeScript or Elixir code, run Lean on concrete scenarios so a **non-engineer** (product manager, ops lead, or stakeholder) can validate the rules without reading code:
 
-- Present that table to the engineer. An engineer can spot a wrong business-rule output immediately without reading Lean tactic proofs or writing test vectors.
-- If any row disagrees with ticket intent, fix the Lean spec first and re-run `ldd sample`.
+1. **Ground every outcome in real Lean execution** (never hand-simulate outcomes in prose):
+   ```bash
+   ldd sample --json
+   # Optionally test specific tricky ticket scenarios directly:
+   ldd sample --json --input '{"subtotalCents":10000,"tier":"vip","couponPercent":30,"hardCapPercent":0}'
+   ```
+2. **Translate the Lean results into a Plain-English Scenario Walkthrough** (do **not** dump raw JSON, cramped code tables, or internal identifiers):
+   - **Section 1 — Decisions Worth Double-Checking (2–4 scenario cards first):** Highlight edge cases where reasonable people could disagree (blocked records, silent removals/clamps, rule overrides):
+     ```markdown
+     **1. [Plain-English title of the situation]**
+     - **Situation:** [Concrete business scenario in everyday units — e.g., "$100 cart", "VIP customer", "0% store cap"]
+     - **What happens:** [Exact outcome computed by Lean, written in plain business language]
+     - **Confirm:** [Direct yes/no question about this decision]
+     ```
+   - **Section 2 — Standard Cases (3–5 short bullets):** One standalone sentence per normal or boundary case (setup → outcome).
+3. **Strict Readability Rules:**
+   - **Zero code jargon:** No function names (`evaluateDiscount`), internal enum/error tags, Lean theorem names, raw JSON, or shorthand IDs.
+   - **No back-references:** Never write `"same as #2"` — restate each scenario so it stands alone.
+   - **Everyday units & domain words:** Write `"$100"` instead of `10000` cents, `"VIP customer"` instead of `tier: "vip"`.
+   - Keep raw technical inputs/theorem names out of the main walkthrough (only share them if the reviewer asks).
+4. If the reviewer says any scenario behaves wrongly, fix the Lean spec first and re-run `ldd sample` before writing host code.
 
 ---
 

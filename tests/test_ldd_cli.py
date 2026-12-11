@@ -148,9 +148,28 @@ class TestLddPlugin(unittest.TestCase):
             self.assertEqual(res_init.returncode, 0, res_init.stderr + res_init.stdout)
 
             # Auto-sample outputs from Lean without any hand-written test cases
-            res_sample = run_cmd([str(LDD_BIN), "sample", "--count", "6"], cwd=proj)
+            res_sample = run_cmd([str(LDD_BIN), "sample", "--count", "4"], cwd=proj)
             self.assertEqual(res_sample.returncode, 0, res_sample.stderr + res_sample.stdout)
-            self.assertIn("AcmeBilling.DiscountPolicy.evaluateDiscount", res_sample.stdout)
+            self.assertIn("Scenario #1 (AcmeBilling.DiscountPolicy.evaluateDiscount)", res_sample.stdout)
+
+            res_sample_json = run_cmd([str(LDD_BIN), "sample", "--json", "--count", "3"], cwd=proj)
+            self.assertEqual(res_sample_json.returncode, 0, res_sample_json.stderr + res_sample_json.stdout)
+            parsed_samples = json.loads(res_sample_json.stdout)
+            self.assertEqual(len(parsed_samples), 3)
+
+            res_custom = run_cmd(
+                [
+                    str(LDD_BIN),
+                    "sample",
+                    "--json",
+                    "--input",
+                    json.dumps({"subtotalCents": 10000, "tier": "vip", "couponPercent": 30, "hardCapPercent": 0}),
+                ],
+                cwd=proj,
+            )
+            self.assertEqual(res_custom.returncode, 0, res_custom.stderr + res_custom.stdout)
+            custom_out = json.loads(res_custom.stdout)
+            self.assertEqual(custom_out[0]["output"], {"appliedPercent": 0, "finalCents": 10000, "capped": True})
 
             # Lock theorems
             res_lock = run_cmd([str(LDD_BIN), "audit", "--update-lock"], cwd=proj)

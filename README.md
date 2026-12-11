@@ -10,7 +10,7 @@ Write **only** your pure Lean spec (`formal/*.lean`), your pure TypeScript or El
 
 1. **Triage & Interview (`SKILL.md`):** Decide if Lean is justified, then clarify edge cases and invariants.
 2. **Pure Lean Spec & Kernel Audit (`ldd audit`):** Prove rules in Lean 4; `ldd-audit.lean` checks axioms, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`/`opaque`, and theorem lockfiles.
-3. **Auto-Sampled Sanity Check (`ldd sample`):** Auto-generates boundary inputs from Lean types and prints an `Input | Lean Output` table for quick human sign-off.
+3. **Plain-English Scenario Walkthrough (`ldd sample`):** Evaluates boundary and custom scenarios through compiled Lean so the agent can present a non-engineer-readable walkthrough for sign-off.
 4. **Type-Driven Auto-Fuzzing (`ldd verify`):** Reflects Lean parameter/return types and literal constants (`ldd-reflect.lean`), generates a hidden temporary Lean runner in `formal/.lake/`, and streams 2,000+ fuzzed inputs to both Lean and your TypeScript (`node`) or Elixir (`mix run --no-start`) function.
 
 > **Scope note (v0.1):** Lifecycle hooks and local telemetry are omitted in v0.1 while validating the core spec-first workflow on initial TypeScript and Elixir tickets.
