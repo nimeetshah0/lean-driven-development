@@ -8,7 +8,7 @@
       "name": "lean-driven-development",
       "source": "./",
       "description": "Spec-first Lean 4 verification, kernel auditing, and type-driven differential auto-fuzzing for TypeScript, Elixir, and any host language.",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "category": "development"
     }
   ]

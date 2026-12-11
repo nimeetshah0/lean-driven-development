@@ -48,11 +48,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.3.1", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.3.2", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.3.1", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.3.2", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -447,11 +447,17 @@ class TestLddPlugin(unittest.TestCase):
                 encoding="utf-8",
             )
             worker_src = (
-                "import json, sys\n"
+                "import json, os, sys\n"
+                "with open(os.environ['LDD_BINDINGS_FILE']) as f:\n"
+                "    bindings = {b['lean']: b for b in json.load(f)['bindings']}\n"
                 "for line in sys.stdin:\n"
                 "    line = line.strip()\n"
                 "    if not line: continue\n"
                 "    req = json.loads(line)\n"
+                "    b = bindings.get(req['fn'])\n"
+                "    if not b or not b.get('params') or not b.get('returnType'):\n"
+                "        print('LDD_JSON:' + json.dumps({'id': req['id'], 'ok': False, 'error': f\"Unbound function: {req['fn']}\"}), flush=True)\n"
+                "        continue\n"
                 "    x = req['args'][0]\n"
                 "    res = 0 if x < 0 else x * 2\n"
                 "    print('LDD_JSON:' + json.dumps({'id': req['id'], 'ok': True, 'result': res}), flush=True)\n"
@@ -476,6 +482,60 @@ class TestLddPlugin(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertIn("100/100 cases", res.stdout)
             self.assertIn("[KILLED]", res.stdout)
+            self.assertIn("via mismatch on Calc.Double.doubleNonNeg", res.stdout)
+            self.assertEqual(worker_path.read_text(encoding="utf-8"), worker_src)
+
+    def test_mutate_does_not_report_runner_crash_as_fake_kill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "py_crash"
+            (proj / "formal" / "Calc").mkdir(parents=True)
+            (proj / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (proj / "formal" / "lakefile.toml").write_text(
+                'name = "calc"\ndefaultTargets = ["Calc"]\n\n[[lean_lib]]\nname = "Calc"\nglobs = ["Calc.+"]\n',
+                encoding="utf-8",
+            )
+            (proj / "formal" / "Calc" / "Double.lean").write_text(
+                "namespace Calc.Double\n"
+                "def doubleNonNeg (x : Int) : Int := if x < 0 then 0 else x * 2\n"
+                "theorem double_non_neg (x : Int) : 0 <= doubleNonNeg x := by\n"
+                "  unfold doubleNonNeg; split <;> omega\n"
+                "end Calc.Double\n",
+                encoding="utf-8",
+            )
+            # Worker passes baseline, but exits(1) on any mutation of `x < 0` or `x * 2`
+            worker_src = (
+                "import json, sys\n"
+                "src = open(__file__).read()\n"
+                "if ('x <' + '= 0') in src or ('x +' + ' 2') in src:\n"
+                "    sys.exit(1)\n"
+                "for line in sys.stdin:\n"
+                "    line = line.strip()\n"
+                "    if not line: continue\n"
+                "    req = json.loads(line)\n"
+                "    x = req['args'][0]\n"
+                "    res = 0 if x < 0 else x * 2\n"
+                "    print('LDD_JSON:' + json.dumps({'id': req['id'], 'ok': True, 'result': res}), flush=True)\n"
+            )
+            worker_path = proj / "worker.py"
+            worker_path.write_text(worker_src, encoding="utf-8")
+            (proj / "ldd.json").write_text(
+                json.dumps(
+                    {
+                        "hostCommand": "python3 worker.py",
+                        "bindings": [
+                            {"lean": "Calc.Double.doubleNonNeg", "host": "double_non_neg", "source": "worker.py"}
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_cmd([str(LDD_BIN), "verify", "--cases", "50", "--mutate"], cwd=proj)
+            self.assertNotEqual(res.returncode, 0, "Runner crash during --mutate must fail, not report fake kills")
+            self.assertIn("[ERROR]", res.stdout)
+            self.assertNotIn("[KILLED]", res.stdout)
             self.assertEqual(worker_path.read_text(encoding="utf-8"), worker_src)
 
 

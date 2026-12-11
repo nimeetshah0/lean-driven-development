@@ -1255,6 +1255,7 @@ def run_mutation_check(
     cwd: Path,
     cfg: Dict[str, Any],
     lang: str,
+    reflection: Dict[str, Any],
     host_proc: Optional[subprocess.Popen[str]],
     baseline_cases: Dict[str, List[Tuple[List[Any], Any]]],
     args: argparse.Namespace,
@@ -1320,54 +1321,85 @@ def run_mutation_check(
                         compile_errors += 1
                         continue
 
-                    mutant_killed = False
+                    outcome = "survived"
                     kill_detail = ""
+                    error_detail = ""
                     for b in file_bindings:
                         lean_fn = b["lean"]
                         for case_idx, (case_args, expected_val) in enumerate(baseline_cases.get(lean_fn, []), start=1):
                             eval_req = {"id": case_idx, "fn": lean_fn, "args": case_args}
-                            host_proc.stdin.write(json.dumps(eval_req) + "\n")
-                            host_proc.stdin.flush()
+                            try:
+                                host_proc.stdin.write(json.dumps(eval_req) + "\n")
+                                host_proc.stdin.flush()
+                            except BrokenPipeError:
+                                outcome = "error"
+                                error_detail = f"host runner closed pipe on {lean_fn} case #{case_idx}"
+                                break
                             eval_resp, eval_err = read_host_json_line(host_proc, f"mutant {lean_fn}#{case_idx}")
-                            if eval_resp is None or not eval_resp.get("ok"):
-                                mutant_killed = True
-                                kill_detail = f"error on {lean_fn} case #{case_idx}"
+                            if eval_resp is None:
+                                outcome = "error"
+                                error_detail = eval_err.strip()
+                                break
+                            if not eval_resp.get("ok"):
+                                err_msg = str(eval_resp.get("error", ""))
+                                if err_msg.startswith("Unbound function:") or err_msg.startswith("Arity mismatch"):
+                                    outcome = "error"
+                                    error_detail = err_msg
+                                    break
+                                outcome = "killed"
+                                kill_detail = f"runtime error on {lean_fn} case #{case_idx}: {err_msg}"
                                 break
                             if eval_resp["result"] != expected_val:
-                                mutant_killed = True
-                                kill_detail = f"{lean_fn} case #{case_idx}"
+                                outcome = "killed"
+                                kill_detail = f"mismatch on {lean_fn} case #{case_idx}"
                                 break
-                        if mutant_killed:
+                        if outcome != "survived":
                             break
                 else:
                     # custom hostCommand with explicit "source"
                     src_path.write_text(mutant["source"], encoding="utf-8")
-                    custom_proc, custom_tmp, custom_err = start_host_runner(cwd, cfg, {"functions": []})
+                    custom_proc, custom_tmp, custom_err = start_host_runner(cwd, cfg, reflection)
                     if custom_proc is None:
                         if custom_tmp and custom_tmp.exists():
                             custom_tmp.unlink()
                         compile_errors += 1
+                        print(f"  [ERROR]    {rel_src}:{mutant['line']} ({mutant['desc']}): {custom_err}")
                         continue
                     try:
                         assert custom_proc.stdin is not None
-                        mutant_killed = False
+                        outcome = "survived"
                         kill_detail = ""
+                        error_detail = ""
                         for b in file_bindings:
                             lean_fn = b["lean"]
                             for case_idx, (case_args, expected_val) in enumerate(baseline_cases.get(lean_fn, []), start=1):
                                 eval_req = {"id": case_idx, "fn": lean_fn, "args": case_args}
-                                custom_proc.stdin.write(json.dumps(eval_req) + "\n")
-                                custom_proc.stdin.flush()
-                                eval_resp, _ = read_host_json_line(custom_proc, f"mutant {lean_fn}#{case_idx}")
-                                if eval_resp is None or not eval_resp.get("ok"):
-                                    mutant_killed = True
-                                    kill_detail = f"error on {lean_fn} case #{case_idx}"
+                                try:
+                                    custom_proc.stdin.write(json.dumps(eval_req) + "\n")
+                                    custom_proc.stdin.flush()
+                                except BrokenPipeError:
+                                    outcome = "error"
+                                    error_detail = f"host runner closed pipe on {lean_fn} case #{case_idx}"
+                                    break
+                                eval_resp, eval_err = read_host_json_line(custom_proc, f"mutant {lean_fn}#{case_idx}")
+                                if eval_resp is None:
+                                    outcome = "error"
+                                    error_detail = eval_err.strip()
+                                    break
+                                if not eval_resp.get("ok"):
+                                    err_msg = str(eval_resp.get("error", ""))
+                                    if err_msg.startswith("Unbound function:") or err_msg.startswith("Arity mismatch"):
+                                        outcome = "error"
+                                        error_detail = err_msg
+                                        break
+                                    outcome = "killed"
+                                    kill_detail = f"runtime error on {lean_fn} case #{case_idx}: {err_msg}"
                                     break
                                 if eval_resp["result"] != expected_val:
-                                    mutant_killed = True
-                                    kill_detail = f"{lean_fn} case #{case_idx}"
+                                    outcome = "killed"
+                                    kill_detail = f"mismatch on {lean_fn} case #{case_idx}"
                                     break
-                            if mutant_killed:
+                            if outcome != "survived":
                                 break
                     finally:
                         try:
@@ -1383,13 +1415,17 @@ def run_mutation_check(
                             custom_tmp.unlink()
                         src_path.write_text(orig_source, encoding="utf-8")
 
-                tested += 1
-                if mutant_killed:
-                    killed += 1
-                    print(f"  [KILLED]   {rel_src}:{mutant['line']} ({mutant['desc']}) via {kill_detail}")
+                if outcome == "error":
+                    compile_errors += 1
+                    print(f"  [ERROR]    {rel_src}:{mutant['line']} ({mutant['desc']}): {error_detail}")
                 else:
-                    survived += 1
-                    print(f"  [SURVIVED] {rel_src}:{mutant['line']} ({mutant['desc']}): {mutant['snippet']}")
+                    tested += 1
+                    if outcome == "killed":
+                        killed += 1
+                        print(f"  [KILLED]   {rel_src}:{mutant['line']} ({mutant['desc']}) via {kill_detail}")
+                    else:
+                        survived += 1
+                        print(f"  [SURVIVED] {rel_src}:{mutant['line']} ({mutant['desc']}): {mutant['snippet']}")
             finally:
                 if tmp_mutant_path and tmp_mutant_path.exists():
                     tmp_mutant_path.unlink()
@@ -1409,8 +1445,10 @@ def run_mutation_check(
     print(
         f"Mutation check: {killed}/{tested} killed"
         + (f" ({survived} survived" if survived else " (0 survived")
-        + (f", {compile_errors} compile errors)" if compile_errors else ")")
+        + (f", {compile_errors} compile/runner errors)" if compile_errors else ")")
     )
+    if tested == 0 and compile_errors > 0:
+        return fail("Mutation check failed: all mutants failed to run (compile/runner errors).")
     if tested > 0 and killed == 0:
         return fail("Mutation check killed 0 mutants; check bindings or test coverage.")
     if args.strict_mutate and survived > 0:
@@ -1528,8 +1566,8 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
                     host_proc.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
                     host_proc.kill()
-                return run_mutation_check(cwd, cfg, lang, None, baseline_cases, args)
-            return run_mutation_check(cwd, cfg, lang, host_proc, baseline_cases, args)
+                return run_mutation_check(cwd, cfg, lang, reflection, None, baseline_cases, args)
+            return run_mutation_check(cwd, cfg, lang, reflection, host_proc, baseline_cases, args)
 
         return 0
     finally:
