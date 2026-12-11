@@ -50,6 +50,24 @@ defmodule Ldd.HostRunner do
 
   defp handle_line(line, dispatch) do
     req = Ldd.HostCodec.decode!(line)
+
+    case req["cmd"] do
+      "load_mutant" ->
+        try do
+          Code.put_compiler_option(:ignore_module_conflict, true)
+          Code.compile_file(req["mutantPath"])
+          %{"cmd" => "load_mutant", "ok" => true}
+        rescue
+          e ->
+            %{"cmd" => "load_mutant", "ok" => false, "error" => Exception.message(e)}
+        end
+
+      _ ->
+        dispatch_eval(req, dispatch)
+    end
+  end
+
+  defp dispatch_eval(req, dispatch) do
     req_id = req["id"]
 
     case Map.get(dispatch, req["fn"]) do

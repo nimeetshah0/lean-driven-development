@@ -34,7 +34,7 @@ def run_cmd(cmd, cwd, check=False):
 
 
 class TestLddPlugin(unittest.TestCase):
-    def test_manifests_valid_json_and_obsolete_files_removed(self):
+    def test_manifests_version_and_trimmed_skill(self):
         manifest_paths = [
             REPO_ROOT / "plugin.json",
             REPO_ROOT / ".claude-plugin" / "plugin.json",
@@ -47,64 +47,72 @@ class TestLddPlugin(unittest.TestCase):
             data = json.loads(path.read_text(encoding="utf-8"))
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
+            if "version" in data:
+                self.assertEqual(data["version"], "0.3.0", f"{path} version mismatch")
+            if "plugins" in data:
+                for p in data["plugins"]:
+                    if "version" in p:
+                        self.assertEqual(p["version"], "0.3.0", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
-        self.assertFalse((REPO_ROOT / "skills" / "lean-driven-development" / "references" / "ndjson-protocol.md").exists())
-        self.assertFalse((REPO_ROOT / "scripts" / "templates" / "StrictJson.lean").exists())
-        self.assertFalse((REPO_ROOT / "scripts" / "templates" / "ExampleOracle.lean").exists())
-        self.assertFalse((REPO_ROOT / "scripts" / "templates" / "ts_verify.mjs").exists())
-        self.assertFalse((REPO_ROOT / "scripts" / "templates" / "elixir_verify.exs").exists())
-        self.assertTrue((REPO_ROOT / "skills" / "lean-driven-development" / "SKILL.md").exists())
+        self.assertFalse((REPO_ROOT / "skills" / "lean-driven-development" / "references").exists())
+        skill_path = REPO_ROOT / "skills" / "lean-driven-development" / "SKILL.md"
+        self.assertTrue(skill_path.exists())
+        self.assertLessEqual(len(skill_path.read_text(encoding="utf-8").splitlines()), 85)
 
-    def test_init_elixir_scaffold_and_no_overwrite(self):
+    def test_init_idempotent_brownfield_and_example_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp:
-            proj = Path(tmp) / "my_elixir_app"
+            # 1. Minimal greenfield init creates only plumbing (no DiscountPolicy)
+            proj = Path(tmp) / "minimal_app"
             proj.mkdir()
-            res = run_cmd([str(LDD_BIN), "init", "--lang", "elixir"], cwd=proj)
+            res = run_cmd([str(LDD_BIN), "init"], cwd=proj)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertTrue((proj / "ldd.json").exists())
-            self.assertTrue((proj / "lib" / "my_elixir_app" / "discount_policy.ex").exists())
-            self.assertFalse((proj / "formal" / "Oracle.lean").exists())
-            self.assertFalse((proj / "formal" / "vectors.ndjson").exists())
-
+            self.assertTrue((proj / "formal" / "lean-toolchain").exists())
+            self.assertTrue((proj / "formal" / "lakefile.toml").exists())
+            self.assertFalse((proj / "formal" / "MinimalApp" / "DiscountPolicy.lean").exists())
+            self.assertFalse((proj / "src" / "discount_policy.ts").exists())
             cfg = json.loads((proj / "ldd.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg["lang"], "elixir")
+            self.assertEqual(cfg, {"bindings": []})
+
+            # Re-running init is idempotent (exits 0)
+            res_again = run_cmd([str(LDD_BIN), "init"], cwd=proj)
+            self.assertEqual(res_again.returncode, 0, res_again.stderr + res_again.stdout)
+            self.assertIn("already initialized", res_again.stdout)
+
+            # 2. Existing formal/ repo is adopted non-destructively
+            brown = Path(tmp) / "brownfield"
+            (brown / "formal" / "Pkg").mkdir(parents=True)
+            (brown / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (brown / "formal" / "Pkg" / "Rules.lean").write_text("def ok : Bool := true\n", encoding="utf-8")
+            res_brown = run_cmd([str(LDD_BIN), "init"], cwd=brown)
+            self.assertEqual(res_brown.returncode, 0, res_brown.stderr + res_brown.stdout)
+            self.assertTrue((brown / "ldd.json").exists())
+            self.assertEqual((brown / "formal" / "Pkg" / "Rules.lean").read_text(encoding="utf-8"), "def ok : Bool := true\n")
+
+            # 3. --example elixir scaffolds example and refuses overwrite without --force
+            ex_proj = Path(tmp) / "my_elixir_app"
+            ex_proj.mkdir()
+            res_ex = run_cmd([str(LDD_BIN), "init", "--example", "elixir"], cwd=ex_proj)
+            self.assertEqual(res_ex.returncode, 0, res_ex.stderr + res_ex.stdout)
+            self.assertTrue((ex_proj / "lib" / "my_elixir_app" / "discount_policy.ex").exists())
+            ex_cfg = json.loads((ex_proj / "ldd.json").read_text(encoding="utf-8"))
             self.assertEqual(
-                cfg["bindings"],
-                [{"lean": "MyElixirApp.DiscountPolicy.evaluateDiscount", "host": "MyElixirApp.DiscountPolicy.evaluate_discount/1"}],
+                ex_cfg,
+                {
+                    "bindings": [
+                        {
+                            "lean": "MyElixirApp.DiscountPolicy.evaluateDiscount",
+                            "host": "MyElixirApp.DiscountPolicy.evaluate_discount/1",
+                        }
+                    ]
+                },
             )
+            res_ex2 = run_cmd([str(LDD_BIN), "init", "--example", "elixir"], cwd=ex_proj)
+            self.assertNotEqual(res_ex2.returncode, 0)
 
-            res2 = run_cmd([str(LDD_BIN), "init", "--lang", "elixir"], cwd=proj)
-            self.assertNotEqual(res2.returncode, 0)
-
-    def test_adopt_and_doctor_brownfield(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proj = Path(tmp) / "brownfield"
-            (proj / "formal" / "Pkg").mkdir(parents=True)
-            (proj / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
-            (proj / "formal" / "Pkg" / "Rules.lean").write_text("def ok : Bool := true\n", encoding="utf-8")
-            (proj / "package.json").write_text(
-                json.dumps({"name": "brownfield", "scripts": {"verify:formal": "echo live"}}),
-                encoding="utf-8",
-            )
-
-            res = run_cmd(
-                [str(LDD_BIN), "adopt", "--verify-cmd", "echo vectors"],
-                cwd=proj,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-            cfg = json.loads((proj / "ldd.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg["auditModules"], ["Pkg.Rules"])
-            self.assertEqual(cfg["verifyCommand"], "echo vectors")
-            self.assertEqual(cfg["liveVerifyCommand"], "pnpm run verify:formal")
-
-            doc = run_cmd([str(LDD_BIN), "doctor", "--json"], cwd=proj)
-            self.assertEqual(doc.returncode, 0, doc.stderr + doc.stdout)
-            report = json.loads(doc.stdout)
-            self.assertTrue(report["ok"])
-
-    def test_lean_audit_catches_all_soundness_loopholes(self):
+    def test_lean_audit_catches_all_soundness_loopholes_and_blocks_sample(self):
         build = run_cmd(["lake", "build"], cwd=FIXTURES_DIR)
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
 
@@ -136,23 +144,49 @@ class TestLddPlugin(unittest.TestCase):
             kinds = {v["kind"] for v in report["violations"]}
             self.assertIn(expected_kind, kinds, f"{mod} violations={report['violations']}")
 
-    def test_typescript_auto_fuzz_sample_mutation_and_lockfile(self):
+        # `ldd sample` must automatically block unsound specs containing `sorry`
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "unsound_app"
+            (proj / "formal" / "App").mkdir(parents=True)
+            (proj / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (proj / "formal" / "lakefile.toml").write_text(
+                'name = "app"\ndefaultTargets = ["App"]\n\n[[lean_lib]]\nname = "App"\nglobs = ["App.+"]\n',
+                encoding="utf-8",
+            )
+            (proj / "formal" / "App" / "Bad.lean").write_text(
+                "namespace App.Bad\n"
+                "def f (x : Int) : Int := x\n"
+                "theorem bad (x : Int) : f x = x + 1 := by sorry\n"
+                "end App.Bad\n",
+                encoding="utf-8",
+            )
+            (proj / "ldd.json").write_text('{"bindings": []}\n', encoding="utf-8")
+            res_sample = run_cmd([str(LDD_BIN), "sample", "--fn", "App.Bad.f", "--json"], cwd=proj)
+            self.assertNotEqual(res_sample.returncode, 0, "ldd sample must fail kernel audit on sorry")
+            self.assertIn("sorryAx", res_sample.stderr)
+
+    def test_spec_first_sample_before_host_code_and_ts_verify_mutate_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             proj = Path(tmp) / "acme_billing"
             proj.mkdir()
 
-            res_init = run_cmd(
-                [str(LDD_BIN), "init", "--lang", "typescript", "--project-name", "AcmeBilling"],
-                cwd=proj,
-            )
+            # 1. Initialize minimal plumbing (no host code yet)
+            res_init = run_cmd([str(LDD_BIN), "init", "--project-name", "AcmeBilling"], cwd=proj)
             self.assertEqual(res_init.returncode, 0, res_init.stderr + res_init.stdout)
 
-            # Auto-sample outputs from Lean without any hand-written test cases
-            res_sample = run_cmd([str(LDD_BIN), "sample", "--count", "4"], cwd=proj)
-            self.assertEqual(res_sample.returncode, 0, res_sample.stderr + res_sample.stdout)
-            self.assertIn("Scenario #1 (AcmeBilling.DiscountPolicy.evaluateDiscount)", res_sample.stdout)
+            # Write Lean spec BEFORE any host file or binding exists
+            spec_src = (REPO_ROOT / "scripts" / "templates" / "ExampleSpec.lean").read_text(encoding="utf-8").replace(
+                "__PROJECT_NAMESPACE__", "AcmeBilling"
+            )
+            spec_path = proj / "formal" / "AcmeBilling" / "DiscountPolicy.lean"
+            spec_path.parent.mkdir(parents=True, exist_ok=True)
+            spec_path.write_text(spec_src, encoding="utf-8")
 
-            res_sample_json = run_cmd([str(LDD_BIN), "sample", "--json", "--count", "3"], cwd=proj)
+            # Spec-first `ldd sample --fn` works before bindings exist, and --json stdout is strictly valid JSON
+            res_sample_json = run_cmd(
+                [str(LDD_BIN), "sample", "--fn", "AcmeBilling.DiscountPolicy.evaluateDiscount", "--json", "--count", "3"],
+                cwd=proj,
+            )
             self.assertEqual(res_sample_json.returncode, 0, res_sample_json.stderr + res_sample_json.stdout)
             parsed_samples = json.loads(res_sample_json.stdout)
             self.assertEqual(len(parsed_samples), 3)
@@ -161,6 +195,8 @@ class TestLddPlugin(unittest.TestCase):
                 [
                     str(LDD_BIN),
                     "sample",
+                    "--fn",
+                    "AcmeBilling.DiscountPolicy.evaluateDiscount",
                     "--json",
                     "--input",
                     json.dumps({"subtotalCents": 10000, "tier": "vip", "couponPercent": 30, "hardCapPercent": 0}),
@@ -171,32 +207,42 @@ class TestLddPlugin(unittest.TestCase):
             custom_out = json.loads(res_custom.stdout)
             self.assertEqual(custom_out[0]["output"], {"appliedPercent": 0, "finalCents": 10000, "capped": True})
 
-            # Lock theorems
-            res_lock = run_cmd([str(LDD_BIN), "audit", "--update-lock"], cwd=proj)
+            # 2. Now add pure TS host code and 1-line binding in zero-boilerplate ldd.json
+            ts_path = proj / "src" / "discount_policy.ts"
+            ts_path.parent.mkdir(parents=True, exist_ok=True)
+            orig_ts = (REPO_ROOT / "scripts" / "templates" / "ExampleHost.ts").read_text(encoding="utf-8")
+            ts_path.write_text(orig_ts, encoding="utf-8")
+            (proj / "ldd.json").write_text(
+                json.dumps(
+                    {
+                        "bindings": [
+                            {
+                                "lean": "AcmeBilling.DiscountPolicy.evaluateDiscount",
+                                "host": "src/discount_policy.ts#evaluateDiscount",
+                            }
+                        ]
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 3. Auto-fuzz verify + automated --mutate (no manual edits to user file!)
+            res_verify = run_cmd([str(LDD_BIN), "verify", "--cases", "300", "--mutate"], cwd=proj)
+            self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
+            self.assertIn("300/300 cases", res_verify.stdout)
+            self.assertIn("Mutation check:", res_verify.stdout)
+            self.assertIn("[KILLED]", res_verify.stdout)
+            self.assertEqual(ts_path.read_text(encoding="utf-8"), orig_ts)
+            self.assertEqual(list((proj / "src").glob(".ldd_mutant_*")), [])
+
+            # 4. Opt-in lockfile via `ldd verify --update-lock`
+            res_lock = run_cmd([str(LDD_BIN), "verify", "--cases", "50", "--update-lock"], cwd=proj)
             self.assertEqual(res_lock.returncode, 0, res_lock.stderr + res_lock.stdout)
             self.assertTrue((proj / "formal" / "theorems.lock.json").exists())
 
-            # Zero-boilerplate auto-fuzz verify passes
-            res_verify = run_cmd([str(LDD_BIN), "verify", "--cases", "300"], cwd=proj)
-            self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
-            self.assertIn("300/300 cases", res_verify.stdout)
-
-            # Mutation check: deliberate bug in TypeScript must be caught by auto-fuzzer
-            ts_path = proj / "src" / "discount_policy.ts"
-            orig_ts = ts_path.read_text(encoding="utf-8")
-            ts_path.write_text(orig_ts.replace("tier === \"vip\" ? 10 : 0", "tier === \"vip\" ? 5 : 0"), encoding="utf-8")
-            res_mut = run_cmd([str(LDD_BIN), "verify", "--cases", "300"], cwd=proj)
-            self.assertNotEqual(res_mut.returncode, 0, "Auto-fuzzer should catch TypeScript mutation")
-            self.assertIn("MISMATCH", res_mut.stderr)
-            self.assertIn("ldd verify --seed", res_mut.stderr)
-
-            # Revert mutation and verify green again
-            ts_path.write_text(orig_ts, encoding="utf-8")
-            res_ok = run_cmd([str(LDD_BIN), "verify", "--cases", "100"], cwd=proj)
-            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
-
-            # Mutating a theorem signature must fail lockfile check
-            spec_path = proj / "formal" / "AcmeBilling" / "DiscountPolicy.lean"
+            # Mutating a theorem signature fails lockfile check
             spec_text = spec_path.read_text(encoding="utf-8")
             idx = spec_text.index("theorem final_cents_non_negative")
             end_idx = spec_text.index("theorem zero_cap_forces_zero_discount")
@@ -206,12 +252,12 @@ class TestLddPlugin(unittest.TestCase):
                 + spec_text[end_idx:]
             )
             spec_path.write_text(weakened, encoding="utf-8")
-            res_weak = run_cmd([str(LDD_BIN), "audit"], cwd=proj)
+            res_weak = run_cmd([str(LDD_BIN), "verify", "--cases", "50"], cwd=proj)
             self.assertNotEqual(res_weak.returncode, 0, "Weakened theorem must fail lockfile check")
             self.assertIn("signature changed", res_weak.stderr)
 
     @unittest.skipUnless(shutil.which("mix"), "Elixir `mix` not installed locally")
-    def test_elixir_auto_fuzz_with_poisoned_test_helper(self):
+    def test_elixir_auto_fuzz_and_mutate_with_poisoned_test_helper(self):
         with tempfile.TemporaryDirectory() as tmp:
             proj = Path(tmp) / "acme_elixir"
             proj.mkdir()
@@ -223,12 +269,11 @@ class TestLddPlugin(unittest.TestCase):
                 'end\n',
                 encoding="utf-8",
             )
-            # Prove mix run --no-start bypasses test_helper.exs (which boots Phoenix/Ecto in real apps)
             (proj / "test").mkdir()
             (proj / "test" / "test_helper.exs").write_text('raise "test_helper.exs must NOT run"\n', encoding="utf-8")
 
             res_init = run_cmd(
-                [str(LDD_BIN), "init", "--lang", "elixir", "--project-name", "AcmeBilling"],
+                [str(LDD_BIN), "init", "--example", "elixir", "--project-name", "AcmeBilling"],
                 cwd=proj,
             )
             self.assertEqual(res_init.returncode, 0, res_init.stderr + res_init.stdout)
@@ -236,20 +281,16 @@ class TestLddPlugin(unittest.TestCase):
             res_sample = run_cmd([str(LDD_BIN), "sample", "--count", "6"], cwd=proj)
             self.assertEqual(res_sample.returncode, 0, res_sample.stderr + res_sample.stdout)
 
-            res_verify = run_cmd([str(LDD_BIN), "verify", "--cases", "300"], cwd=proj)
-            self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
-            self.assertIn("300/300 cases", res_verify.stdout)
-
-            # Inject mutation in Elixir code
             ex_path = proj / "lib" / "acme_billing" / "discount_policy.ex"
             orig_ex = ex_path.read_text(encoding="utf-8")
-            ex_path.write_text(orig_ex.replace("if tier == :vip, do: 10, else: 0", "if tier == :vip, do: 5, else: 0"), encoding="utf-8")
-            res_mut = run_cmd([str(LDD_BIN), "verify", "--cases", "300"], cwd=proj)
-            self.assertNotEqual(res_mut.returncode, 0, "Auto-fuzzer should catch Elixir mutation")
-            self.assertIn("MISMATCH", res_mut.stderr)
 
+            res_verify = run_cmd([str(LDD_BIN), "verify", "--cases", "300", "--mutate"], cwd=proj)
+            self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
+            self.assertIn("300/300 cases", res_verify.stdout)
+            self.assertIn("[KILLED]", res_verify.stdout)
+            self.assertEqual(ex_path.read_text(encoding="utf-8"), orig_ex)
 
-    def test_string_literal_harvesting_catches_option_string_branch_mutation(self):
+    def test_string_literal_harvesting_with_minimal_ldd_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             proj = Path(tmp) / "promo_app"
             (proj / "formal" / "Promo").mkdir(parents=True)
@@ -283,13 +324,9 @@ class TestLddPlugin(unittest.TestCase):
             (proj / "ldd.json").write_text(
                 json.dumps(
                     {
-                        "schemaVersion": 1,
-                        "formalDir": "formal",
-                        "lang": "typescript",
-                        "auditModules": ["Promo.PassRule"],
                         "bindings": [
                             {"lean": "Promo.PassRule.allowPass", "host": "src/pass_rule.ts#allowPass"}
-                        ],
+                        ]
                     },
                     indent=2,
                 )
@@ -302,7 +339,6 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIn("bool(true=", res_ok.stdout)
             self.assertNotIn("bool(true=0,", res_ok.stdout)
 
-            # Break only the harvested "pass_24h" branch in TypeScript
             (proj / "src" / "pass_rule.ts").write_text(
                 "export function allowPass(input) {\n"
                 "  if (input.promoCode === \"pass_24h\") return false;\n"
@@ -314,7 +350,7 @@ class TestLddPlugin(unittest.TestCase):
             self.assertNotEqual(res_mut.returncode, 0, "Expected harvested pass_24h mutation to be caught")
             self.assertIn("pass_24h", res_mut.stderr)
 
-    def test_generic_host_command_python_worker(self):
+    def test_generic_host_command_python_worker_and_mutate(self):
         with tempfile.TemporaryDirectory() as tmp:
             proj = Path(tmp) / "py_host"
             (proj / "formal" / "Calc").mkdir(parents=True)
@@ -331,7 +367,7 @@ class TestLddPlugin(unittest.TestCase):
                 "end Calc.Double\n",
                 encoding="utf-8",
             )
-            (proj / "worker.py").write_text(
+            worker_src = (
                 "import json, sys\n"
                 "for line in sys.stdin:\n"
                 "    line = line.strip()\n"
@@ -339,17 +375,17 @@ class TestLddPlugin(unittest.TestCase):
                 "    req = json.loads(line)\n"
                 "    x = req['args'][0]\n"
                 "    res = 0 if x < 0 else x * 2\n"
-                "    print('LDD_JSON:' + json.dumps({'id': req['id'], 'ok': True, 'result': res}), flush=True)\n",
-                encoding="utf-8",
+                "    print('LDD_JSON:' + json.dumps({'id': req['id'], 'ok': True, 'result': res}), flush=True)\n"
             )
+            worker_path = proj / "worker.py"
+            worker_path.write_text(worker_src, encoding="utf-8")
             (proj / "ldd.json").write_text(
                 json.dumps(
                     {
-                        "schemaVersion": 1,
-                        "formalDir": "formal",
                         "hostCommand": "python3 worker.py",
-                        "auditModules": ["Calc.Double"],
-                        "bindings": [{"lean": "Calc.Double.doubleNonNeg", "host": "double_non_neg"}],
+                        "bindings": [
+                            {"lean": "Calc.Double.doubleNonNeg", "host": "double_non_neg", "source": "worker.py"}
+                        ],
                     },
                     indent=2,
                 )
@@ -357,9 +393,11 @@ class TestLddPlugin(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            res = run_cmd([str(LDD_BIN), "verify", "--cases", "100"], cwd=proj)
+            res = run_cmd([str(LDD_BIN), "verify", "--cases", "100", "--mutate"], cwd=proj)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertIn("100/100 cases", res.stdout)
+            self.assertIn("[KILLED]", res.stdout)
+            self.assertEqual(worker_path.read_text(encoding="utf-8"), worker_src)
 
 
 if __name__ == "__main__":

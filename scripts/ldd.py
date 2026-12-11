@@ -95,16 +95,39 @@ def detect_lean_toolchain() -> str:
 def load_config(cwd: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     cfg_path = cwd / "ldd.json"
     if not cfg_path.exists():
-        return None, f"Missing {cfg_path}. Run `ldd init` or `ldd adopt` first."
+        return None, f"Missing {cfg_path}. Run `ldd init` first."
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         return None, f"Invalid JSON in {cfg_path}: {exc}"
     if not isinstance(data, dict):
         return None, f"{cfg_path} must be a JSON object."
-    if data.get("schemaVersion") != 1:
-        return None, f"Unsupported schemaVersion in {cfg_path}: expected 1, got {data.get('schemaVersion')!r}"
+    schema_ver = data.get("schemaVersion", 1)
+    if schema_ver != 1:
+        return None, f"Unsupported schemaVersion in {cfg_path}: expected 1, got {schema_ver!r}"
     return data, None
+
+
+def infer_lang(cfg: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    if cfg.get("hostCommand"):
+        return "custom", None
+    if cfg.get("lang"):
+        return str(cfg["lang"]), None
+    bindings = cfg.get("bindings") or []
+    if not bindings:
+        return None, "No bindings configured in ldd.json."
+    detected: Set[str] = set()
+    for b in bindings:
+        host = str(b.get("host", ""))
+        if "#" in host:
+            detected.add("typescript")
+        elif re.match(r"^.+?\.[a-zA-Z0-9_!?]+/\d+$", host):
+            detected.add("elixir")
+        else:
+            return None, f"Cannot infer host language from binding '{host}'. Use 'file.ts#fn', 'Mod.fun/arity', or set 'hostCommand'."
+    if len(detected) > 1:
+        return None, f"Mixed host languages in bindings ({', '.join(sorted(detected))}); set 'hostCommand' or use one language per ldd.json."
+    return next(iter(detected)), None
 
 
 def write_file_safe(path: Path, content: str, force: bool) -> None:
@@ -129,21 +152,20 @@ def to_snake_case(name: str) -> str:
 
 
 def check_toolchain_sync(cwd: Path, cfg: Dict[str, Any]) -> Tuple[bool, str]:
-    sync_cfg = cfg.get("toolchainSync") or {}
-    if not sync_cfg.get("enabled"):
+    sync_cfg = cfg.get("toolchainSync")
+    if isinstance(sync_cfg, dict) and sync_cfg.get("enabled") is False:
         return True, "toolchainSync disabled"
+    explicit_enabled = isinstance(sync_cfg, dict) and sync_cfg.get("enabled") is True
+    tv_rel = sync_cfg.get("toolVersions", ".tool-versions") if isinstance(sync_cfg, dict) else ".tool-versions"
     formal_dir = cwd / cfg.get("formalDir", "formal")
     tc_path = formal_dir / "lean-toolchain"
-    tv_path = cwd / sync_cfg.get("toolVersions", ".tool-versions")
-    if not tc_path.exists():
-        return False, f"Missing {tc_path}"
+    tv_path = cwd / tv_rel
+
     if not tv_path.exists():
-        return False, f"Missing {tv_path}"
-    tc_raw = tc_path.read_text(encoding="utf-8").strip()
-    m = re.match(r"^leanprover/lean4:v?(\S+)$", tc_raw)
-    if not m:
-        return False, f"Invalid formal/lean-toolchain: {tc_raw!r}"
-    tc_ver = m.group(1)
+        if explicit_enabled:
+            return False, f"Missing {tv_path}"
+        return True, "no .tool-versions"
+
     tv_ver = None
     for line in tv_path.read_text(encoding="utf-8").splitlines():
         stripped = line.split("#", 1)[0].strip()
@@ -152,7 +174,17 @@ def check_toolchain_sync(cwd: Path, cfg: Dict[str, Any]) -> Tuple[bool, str]:
             tv_ver = parts[1]
             break
     if tv_ver is None:
-        return False, f"No `lean4 <version>` entry found in {tv_path}"
+        if explicit_enabled:
+            return False, f"No `lean4 <version>` entry found in {tv_path}"
+        return True, "no lean4 entry in .tool-versions"
+
+    if not tc_path.exists():
+        return False, f"Missing {tc_path}"
+    tc_raw = tc_path.read_text(encoding="utf-8").strip()
+    m = re.match(r"^leanprover/lean4:v?(\S+)$", tc_raw)
+    if not m:
+        return False, f"Invalid formal/lean-toolchain: {tc_raw!r}"
+    tc_ver = m.group(1)
     if tv_ver != tc_ver:
         return False, f".tool-versions lean4 ({tv_ver}) != formal/lean-toolchain ({tc_ver})"
     return True, f"synced at {tc_ver}"
@@ -174,26 +206,35 @@ def discover_lean_modules(formal_dir: Path) -> List[str]:
     return mods
 
 
-def resolve_audit_modules(cwd: Path, cfg: Dict[str, Any]) -> List[str]:
+def resolve_audit_modules(cwd: Path, cfg: Dict[str, Any], extra_fns: Optional[List[str]] = None) -> List[str]:
     if cfg.get("auditModules"):
         return list(cfg["auditModules"])
     mods: List[str] = []
-    for b in cfg.get("bindings") or []:
-        lean_fn = b.get("lean", "")
+    for mod in discover_lean_modules(cwd / cfg.get("formalDir", "formal")):
+        if mod not in mods:
+            mods.append(mod)
+    fn_names = [b.get("lean", "") for b in (cfg.get("bindings") or [])] + list(extra_fns or [])
+    for lean_fn in fn_names:
         if "." in lean_fn:
             mod = lean_fn.rsplit(".", 1)[0]
             if mod not in mods:
                 mods.append(mod)
-    if mods:
-        return mods
-    return discover_lean_modules(cwd / cfg.get("formalDir", "formal"))
+    return mods
 
 
 def cmd_init(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    ns = sanitize_namespace(args.project_name or cwd.name)
+    formal_rel = args.formal_dir or "formal"
+    formal_dir = cwd / formal_rel
+    existing_mods = discover_lean_modules(formal_dir)
+
+    if args.project_name:
+        ns = sanitize_namespace(args.project_name)
+    elif existing_mods:
+        ns = sanitize_namespace(existing_mods[0].split(".", 1)[0])
+    else:
+        ns = sanitize_namespace(cwd.name)
     snake_ns = to_snake_case(ns) or "app_formal"
-    lang = args.lang
     toolchain = detect_lean_toolchain()
 
     lakefile_toml = (
@@ -204,107 +245,70 @@ def cmd_init(args: argparse.Namespace) -> int:
         f'globs = ["{ns}.+"]\n'
     )
 
-    spec_src = (TEMPLATES_DIR / "ExampleSpec.lean").read_text(encoding="utf-8").replace("__PROJECT_NAMESPACE__", ns)
+    ldd_cfg: Dict[str, Any] = {}
+    if formal_rel != "formal":
+        ldd_cfg["formalDir"] = formal_rel
 
-    if lang == "typescript":
-        host_path = cwd / "src" / "discount_policy.ts"
-        host_src = (TEMPLATES_DIR / "ExampleHost.ts").read_text(encoding="utf-8")
-        binding_host = "src/discount_policy.ts#evaluateDiscount"
-    else:
-        host_path = cwd / "lib" / snake_ns / "discount_policy.ex"
-        host_src = (TEMPLATES_DIR / "ExampleHost.ex").read_text(encoding="utf-8").replace("__PROJECT_NAMESPACE__", ns)
-        binding_host = f"{ns}.DiscountPolicy.evaluate_discount/1"
-
-    ldd_cfg = {
-        "schemaVersion": 1,
-        "formalDir": "formal",
-        "lang": lang,
-        "auditModules": [f"{ns}.DiscountPolicy"],
-        "lockFile": "formal/theorems.lock.json",
-        "toolchainSync": {"enabled": False, "toolVersions": ".tool-versions"},
-        "bindings": [
+    if args.example:
+        lang = args.example
+        spec_src = (TEMPLATES_DIR / "ExampleSpec.lean").read_text(encoding="utf-8").replace("__PROJECT_NAMESPACE__", ns)
+        if lang == "typescript":
+            host_path = cwd / "src" / "discount_policy.ts"
+            host_src = (TEMPLATES_DIR / "ExampleHost.ts").read_text(encoding="utf-8")
+            binding_host = "src/discount_policy.ts#evaluateDiscount"
+        else:
+            host_path = cwd / "lib" / snake_ns / "discount_policy.ex"
+            host_src = (TEMPLATES_DIR / "ExampleHost.ex").read_text(encoding="utf-8").replace("__PROJECT_NAMESPACE__", ns)
+            binding_host = f"{ns}.DiscountPolicy.evaluate_discount/1"
+        ldd_cfg["bindings"] = [
             {
                 "lean": f"{ns}.DiscountPolicy.evaluateDiscount",
                 "host": binding_host,
             }
-        ],
-    }
+        ]
+        planned: List[Tuple[Path, str]] = [
+            (cwd / "ldd.json", json.dumps(ldd_cfg, indent=2) + "\n"),
+            (formal_dir / "lean-toolchain", toolchain + "\n"),
+            (formal_dir / "lakefile.toml", lakefile_toml),
+            (formal_dir / ns / "DiscountPolicy.lean", spec_src),
+            (host_path, host_src),
+        ]
+        if not args.force:
+            conflicts = [str(p) for p, _ in planned if p.exists()]
+            if conflicts:
+                return fail(
+                    "Refusing to overwrite existing files without --force:\n  - "
+                    + "\n  - ".join(conflicts)
+                )
+        for path, content in planned:
+            write_file_safe(path, content, force=args.force)
+        print(f"Initialized LDD example ({lang}, namespace={ns}, toolchain={toolchain}).")
+        print("Next steps:")
+        print("  1. Eyeball Lean outputs:  ldd sample")
+        print("  2. Run auto-fuzz verify:  ldd verify --mutate")
+        return 0
 
-    planned: List[Tuple[Path, str]] = [
+    ldd_cfg["bindings"] = []
+    plumbing: List[Tuple[Path, str]] = [
         (cwd / "ldd.json", json.dumps(ldd_cfg, indent=2) + "\n"),
-        (cwd / "formal" / "lean-toolchain", toolchain + "\n"),
-        (cwd / "formal" / "lakefile.toml", lakefile_toml),
-        (cwd / "formal" / ns / "DiscountPolicy.lean", spec_src),
-        (host_path, host_src),
+        (formal_dir / "lean-toolchain", toolchain + "\n"),
+        (formal_dir / "lakefile.toml", lakefile_toml),
     ]
+    to_write = plumbing if args.force else [(p, c) for p, c in plumbing if not p.exists()]
+    if not to_write:
+        print("LDD already initialized (pass --force to recreate).")
+        return 0
 
-    if not args.force:
-        conflicts = [str(p) for p, _ in planned if p.exists()]
-        if conflicts:
-            return fail(
-                "Refusing to overwrite existing files without --force:\n  - "
-                + "\n  - ".join(conflicts)
-            )
+    for path, content in to_write:
+        write_file_safe(path, content, force=True)
 
-    for path, content in planned:
-        write_file_safe(path, content, force=args.force)
-
-    print(f"Initialized LDD ({lang}, namespace={ns}, toolchain={toolchain}).")
+    created_names = ", ".join(str(p.relative_to(cwd)) for p, _ in to_write)
+    print(f"Initialized LDD ({created_names}; namespace={ns}, toolchain={toolchain}).")
+    if existing_mods:
+        print(f"Detected existing Lean modules: {', '.join(existing_mods)}")
     print("Next steps:")
-    print("  1. Audit Lean proofs:     ldd audit --update-lock")
-    print("  2. Eyeball Lean outputs:  ldd sample")
-    print("  3. Run auto-fuzz verify:  ldd verify")
-    return 0
-
-
-def cmd_adopt(args: argparse.Namespace) -> int:
-    cwd = Path.cwd()
-    cfg_path = cwd / "ldd.json"
-    if cfg_path.exists() and not args.force:
-        return fail(f"{cfg_path} already exists (pass --force to overwrite).")
-
-    formal_dir = cwd / args.formal_dir
-    if not formal_dir.exists():
-        return fail(f"Formal directory {formal_dir} does not exist. Use `ldd init` for greenfield setup.")
-
-    audit_modules = args.audit_modules or discover_lean_modules(formal_dir)
-    if not audit_modules:
-        return fail(f"Could not detect Lean spec modules under {formal_dir}. Pass --audit-modules.")
-
-    verify_cmd = args.verify_cmd
-    live_verify_cmd = args.live_verify_cmd
-    if (cwd / "package.json").exists():
-        pkg = json.loads((cwd / "package.json").read_text(encoding="utf-8"))
-        scripts = pkg.get("scripts", {})
-        if not live_verify_cmd and "verify:formal" in scripts:
-            live_verify_cmd = "pnpm run verify:formal"
-        if not verify_cmd and (cwd / "scripts" / "lean-conformance.test.mjs").exists():
-            verify_cmd = "node scripts/lean-conformance.test.mjs"
-
-    if not verify_cmd and not live_verify_cmd:
-        return fail("Could not auto-detect --verify-cmd. Pass --verify-cmd explicitly.")
-
-    toolchain_sync = {
-        "enabled": bool(args.toolchain_sync or (cwd / ".tool-versions").exists()),
-        "toolVersions": ".tool-versions",
-    }
-
-    cfg = {
-        "schemaVersion": 1,
-        "formalDir": args.formal_dir,
-        "auditModules": audit_modules,
-        "lockFile": f"{args.formal_dir}/theorems.lock.json",
-        "verifyCommand": verify_cmd or live_verify_cmd,
-        "liveVerifyCommand": live_verify_cmd or verify_cmd,
-        "toolchainSync": toolchain_sync,
-    }
-
-    write_file_safe(cfg_path, json.dumps(cfg, indent=2) + "\n", force=True)
-    print(f"Created {cfg_path} (non-destructive brownfield adoption).")
-    print(f"  auditModules: {audit_modules}")
-    print(f"  verifyCommand: {cfg['verifyCommand']}")
-    print(f"  liveVerifyCommand: {cfg['liveVerifyCommand']}")
-    print("Next: run `ldd audit --update-lock` and `ldd doctor`.")
+    print(f"  1. Write spec in {formal_rel}/{ns}/<Module>.lean, then run: ldd sample --fn {ns}.<Module>.<fn>")
+    print("  2. Implement pure host code, add binding to ldd.json, and run: ldd verify --mutate")
     return 0
 
 
@@ -319,11 +323,13 @@ def run_lake_build(formal_dir: Path, lake_bin: str) -> Tuple[int, str]:
     return res.returncode, res.stdout
 
 
-def run_kernel_audit(cwd: Path, cfg: Dict[str, Any], lake_bin: str) -> Tuple[int, Optional[Dict[str, Any]], str]:
+def run_kernel_audit(
+    cwd: Path, cfg: Dict[str, Any], lake_bin: str, extra_fns: Optional[List[str]] = None
+) -> Tuple[int, Optional[Dict[str, Any]], str]:
     formal_dir = cwd / cfg.get("formalDir", "formal")
-    modules = resolve_audit_modules(cwd, cfg)
+    modules = resolve_audit_modules(cwd, cfg, extra_fns=extra_fns)
     if not modules:
-        return 1, None, "No auditModules or bindings configured in ldd.json."
+        return 1, None, "No Lean modules found under formalDir or bindings in ldd.json."
 
     b_rc, b_out = run_lake_build(formal_dir, lake_bin)
     if b_rc != 0:
@@ -386,56 +392,51 @@ def check_or_update_lock(
     return len(diffs) == 0, diffs
 
 
-def cmd_audit(args: argparse.Namespace) -> int:
-    cwd = Path.cwd()
-    cfg, err = load_config(cwd)
-    if err or cfg is None:
-        return fail(err or "Failed to load ldd.json")
-
-    formal_dir = cwd / cfg.get("formalDir", "formal")
-    lake_bin = resolve_lake_binary(formal_dir)
-    if not lake_bin:
-        return fail("Lean 4 `lake` binary not found in PATH, ~/.elan/bin, ~/.asdf/shims, or mise shims.")
-
-    rc, report, stderr = run_kernel_audit(cwd, cfg, lake_bin)
+def run_audit_and_lock(
+    cwd: Path,
+    cfg: Dict[str, Any],
+    lake_bin: str,
+    update_lock: bool = False,
+    quiet: bool = False,
+    extra_fns: Optional[List[str]] = None,
+) -> int:
+    rc, report, stderr = run_kernel_audit(cwd, cfg, lake_bin, extra_fns=extra_fns)
     if report is None:
         return fail(stderr)
 
-    lock_ok, lock_diffs = check_or_update_lock(cwd, cfg, report, update_lock=args.update_lock)
+    lock_ok, lock_diffs = check_or_update_lock(cwd, cfg, report, update_lock=update_lock)
     overall_ok = bool(report.get("ok")) and lock_ok
 
-    if args.json:
-        out = dict(report)
-        out["lockOk"] = lock_ok
-        out["lockDiffs"] = lock_diffs
-        out["ok"] = overall_ok
-        print(json.dumps(out, indent=2))
-        return 0 if overall_ok else 1
-
-    print(
-        f"Kernel audit: {'PASS' if report.get('ok') else 'FAIL'} "
-        f"({report.get('theoremCount', 0)} theorems across {', '.join(report.get('modules', []))})"
-    )
+    if not quiet:
+        print(
+            f"Kernel audit: {'PASS' if report.get('ok') else 'FAIL'} "
+            f"({report.get('theoremCount', 0)} theorems across {', '.join(report.get('modules', []))})"
+        )
     for v in report.get("violations", []):
         print(f"  [VIOLATION:{v['kind']}] {v['decl']}: {v['detail']}", file=sys.stderr)
-    if args.update_lock and report.get("ok"):
-        print(f"Updated theorem lockfile: {cfg.get('lockFile', 'formal/theorems.lock.json')}")
+
+    lock_rel = cfg.get("lockFile", "formal/theorems.lock.json")
+    if update_lock and report.get("ok"):
+        if not quiet:
+            print(f"Updated theorem lockfile: {lock_rel}")
     elif not lock_ok:
-        print("Theorem lockfile check: FAIL (use `ldd audit --update-lock` if change is intentional)", file=sys.stderr)
+        print("Theorem lockfile check: FAIL (use `ldd verify --update-lock` if change is intentional)", file=sys.stderr)
         for d in lock_diffs:
             print(f"  {d}", file=sys.stderr)
-    elif (cwd / cfg.get("lockFile", "formal/theorems.lock.json")).exists():
-        print(f"Theorem lockfile check: PASS ({cfg.get('lockFile', 'formal/theorems.lock.json')})")
+    elif not quiet and (cwd / lock_rel).exists():
+        print(f"Theorem lockfile check: PASS ({lock_rel})")
 
     return 0 if overall_ok else 1
 
 
-def reflect_bindings(cwd: Path, cfg: Dict[str, Any], lake_bin: str) -> Tuple[Optional[Dict[str, Any]], str]:
+def reflect_bindings(
+    cwd: Path, cfg: Dict[str, Any], lake_bin: str, fns_override: Optional[List[str]] = None
+) -> Tuple[Optional[Dict[str, Any]], str]:
     formal_dir = cwd / cfg.get("formalDir", "formal")
-    modules = resolve_audit_modules(cwd, cfg)
-    fns = [b["lean"] for b in (cfg.get("bindings") or [])]
+    fns = list(fns_override) if fns_override is not None else [b["lean"] for b in (cfg.get("bindings") or []) if b.get("lean")]
+    modules = resolve_audit_modules(cwd, cfg, extra_fns=fns)
     if not modules or not fns:
-        return None, "No bindings configured in ldd.json."
+        return None, "No Lean functions to reflect. Pass --fn <Module.fn> or add bindings in ldd.json."
 
     res = subprocess.run(
         [
@@ -793,22 +794,64 @@ def summarize_return_coverage(ret_schema: Dict[str, Any], results: List[Any]) ->
     return notes
 
 
+def find_uncovered_variants(ret_schema: Dict[str, Any], results: List[Any]) -> List[str]:
+    uncovered: List[str] = []
+    if ret_schema["kind"] == "bool":
+        if sum(1 for r in results if r is True) == 0:
+            uncovered.append("true")
+        if sum(1 for r in results if r is False) == 0:
+            uncovered.append("false")
+    elif ret_schema["kind"] == "enum":
+        for c in ret_schema["ctors"]:
+            if sum(1 for r in results if r == c) == 0:
+                uncovered.append(c)
+    elif ret_schema["kind"] == "struct":
+        for f in ret_schema["fields"]:
+            fn = f["name"]
+            ft = f["type"]
+            if ft["kind"] == "bool":
+                if sum(1 for r in results if isinstance(r, dict) and r.get(fn) is True) == 0:
+                    uncovered.append(f"{fn}=true")
+                if sum(1 for r in results if isinstance(r, dict) and r.get(fn) is False) == 0:
+                    uncovered.append(f"{fn}=false")
+            elif ft["kind"] == "enum":
+                for c in ft["ctors"]:
+                    if sum(1 for r in results if isinstance(r, dict) and r.get(fn) == c) == 0:
+                        uncovered.append(f"{fn}={c}")
+    return uncovered
+
+
 def cmd_sample(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
     cfg, err = load_config(cwd)
     if err or cfg is None:
         return fail(err or "Failed to load ldd.json")
 
+    sync_ok, sync_msg = check_toolchain_sync(cwd, cfg)
+    if not sync_ok:
+        return fail(f"Toolchain sync failed: {sync_msg}")
+
     formal_dir = cwd / cfg.get("formalDir", "formal")
     lake_bin = resolve_lake_binary(formal_dir)
     if not lake_bin:
         return fail("`ldd sample` requires Lean 4 `lake`.")
 
-    b_rc, b_out = run_lake_build(formal_dir, lake_bin)
-    if b_rc != 0:
-        return fail(f"`lake build` failed:\n{b_out}")
+    target_fns = [args.fn] if args.fn else [b["lean"] for b in (cfg.get("bindings") or []) if b.get("lean")]
+    if not target_fns:
+        return fail("No Lean functions to sample. Pass --fn <Module.fn> or add bindings in ldd.json.")
 
-    reflection, r_err = reflect_bindings(cwd, cfg, lake_bin)
+    if not args.skip_audit:
+        audit_rc = run_audit_and_lock(
+            cwd, cfg, lake_bin, update_lock=False, quiet=args.json, extra_fns=target_fns
+        )
+        if audit_rc != 0:
+            return audit_rc
+    else:
+        b_rc, b_out = run_lake_build(formal_dir, lake_bin)
+        if b_rc != 0:
+            return fail(f"`lake build` failed:\n{b_out}")
+
+    reflection, r_err = reflect_bindings(cwd, cfg, lake_bin, fns_override=target_fns)
     if reflection is None:
         return fail(r_err)
 
@@ -895,13 +938,10 @@ def cmd_sample(args: argparse.Namespace) -> int:
 
 
 def start_host_runner(cwd: Path, cfg: Dict[str, Any], reflection: Dict[str, Any]) -> Tuple[Optional[subprocess.Popen[str]], Optional[Path], str]:
-    lang = cfg.get("lang")
+    lang, lang_err = infer_lang(cfg)
+    if lang_err or not lang:
+        return None, None, lang_err or "Cannot determine host language."
     bindings_cfg = cfg.get("bindings") or []
-    if not lang:
-        if any("#" in b.get("host", "") for b in bindings_cfg):
-            lang = "typescript"
-        else:
-            lang = "elixir"
 
     fn_map = {fn["name"]: fn for fn in reflection.get("functions", [])}
     enriched_bindings = []
@@ -956,11 +996,437 @@ def start_host_runner(cwd: Path, cfg: Dict[str, Any], reflection: Dict[str, Any]
     return proc, tmp_path, ""
 
 
+def read_host_json_line(host_proc: subprocess.Popen[str], context: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    assert host_proc.stdout is not None
+    while True:
+        raw_host_line = host_proc.stdout.readline()
+        if not raw_host_line:
+            err_s = host_proc.stderr.read() if host_proc.stderr else ""
+            return None, f"Host runner exited unexpectedly ({context}): {err_s}"
+        stripped_host = raw_host_line.strip()
+        if stripped_host.startswith("LDD_JSON:"):
+            payload = stripped_host[len("LDD_JSON:"):]
+            try:
+                return json.loads(payload), ""
+            except json.JSONDecodeError as exc:
+                return None, f"Invalid JSON from host runner ({context}): {exc}: {payload}"
+
+
+def locate_host_source(cwd: Path, binding: Dict[str, Any], lang: str) -> Optional[Path]:
+    if binding.get("source"):
+        p = (cwd / str(binding["source"])).resolve()
+        return p if p.exists() else None
+    host = str(binding.get("host", ""))
+    if lang == "typescript" and "#" in host:
+        rel = host.split("#", 1)[0]
+        p = (cwd / rel).resolve()
+        return p if p.exists() else None
+    if lang == "elixir":
+        m = re.match(r"^(.+?)\.[a-zA-Z0-9_!?]+/\d+$", host)
+        if m:
+            mod_name = m.group(1)
+            mod_pat = re.compile(r"^\s*defmodule\s+" + re.escape(mod_name) + r"\b", re.MULTILINE)
+            lib_dir = cwd / "lib"
+            if lib_dir.exists():
+                for ex_file in sorted(lib_dir.rglob("*.ex")):
+                    try:
+                        if mod_pat.search(ex_file.read_text(encoding="utf-8")):
+                            return ex_file.resolve()
+                    except OSError:
+                        continue
+    return None
+
+
+def extract_executable_spans(source: str, suffix: str) -> List[Tuple[int, int, int, str]]:
+    """Return (line_no, line_start_idx, span_start, span_end) for non-comment, non-string code."""
+    spans: List[Tuple[int, int, int, str]] = []
+    n = len(source)
+    i = 0
+    line_no = 1
+    in_block_comment = False
+    in_heredoc = False
+    heredoc_delim = ""
+
+    while i < n:
+        line_start = i
+        nl = source.find("\n", i)
+        line_end = nl if nl != -1 else n
+        line_text = source[line_start:line_end]
+        stripped = line_text.lstrip()
+
+        if in_block_comment:
+            end_bc = line_text.find("*/")
+            if end_bc == -1:
+                i = line_end + 1 if nl != -1 else n
+                line_no += 1
+                continue
+            j = line_start + end_bc + 2
+            in_block_comment = False
+        elif in_heredoc:
+            end_hd = line_text.find(heredoc_delim)
+            if end_hd == -1:
+                i = line_end + 1 if nl != -1 else n
+                line_no += 1
+                continue
+            j = line_start + end_hd + len(heredoc_delim)
+            in_heredoc = False
+        else:
+            j = line_start
+
+        if j == line_start and (
+            stripped.startswith("import ")
+            or stripped.startswith("export type ")
+            or stripped.startswith("export interface ")
+            or stripped.startswith("type ")
+        ):
+            i = line_end + 1 if nl != -1 else n
+            line_no += 1
+            continue
+
+        cur_span_start: Optional[int] = None
+        while j < line_end:
+            ch = source[j]
+            two = source[j:j + 2]
+            three = source[j:j + 3]
+
+            if three in ('"""', "'''") and suffix in {".ex", ".exs", ".py"}:
+                if cur_span_start is not None:
+                    spans.append((line_no, cur_span_start, j, source[cur_span_start:j]))
+                    cur_span_start = None
+                close_idx = source.find(three, j + 3, line_end)
+                if close_idx == -1:
+                    in_heredoc = True
+                    heredoc_delim = three
+                    j = line_end
+                    break
+                j = close_idx + 3
+                continue
+
+            if two == "/*" and suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs"}:
+                if cur_span_start is not None:
+                    spans.append((line_no, cur_span_start, j, source[cur_span_start:j]))
+                    cur_span_start = None
+                close_idx = source.find("*/", j + 2, line_end)
+                if close_idx == -1:
+                    in_block_comment = True
+                    j = line_end
+                    break
+                j = close_idx + 2
+                continue
+
+            if two == "//" and suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs"}:
+                break
+
+            if ch == "#" and suffix in {".ex", ".exs", ".py"}:
+                break
+
+            if ch in ('"', "'", "`"):
+                if cur_span_start is not None:
+                    spans.append((line_no, cur_span_start, j, source[cur_span_start:j]))
+                    cur_span_start = None
+                quote = ch
+                j += 1
+                while j < line_end:
+                    if source[j] == "\\":
+                        j += 2
+                        continue
+                    if source[j] == quote:
+                        j += 1
+                        break
+                    j += 1
+                continue
+
+            if cur_span_start is None:
+                cur_span_start = j
+            j += 1
+
+        if cur_span_start is not None and j > cur_span_start:
+            spans.append((line_no, cur_span_start, j, source[cur_span_start:j]))
+
+        i = line_end + 1 if nl != -1 else n
+        line_no += 1
+
+    return spans
+
+
+MUTATION_RULES: List[Tuple[str, re.Pattern[str], str]] = [
+    ("equality", re.compile(r" === "), " !== "),
+    ("equality", re.compile(r" !== "), " === "),
+    ("equality", re.compile(r"(?<![=!]) == (?!=)"), " != "),
+    ("equality", re.compile(r" != (?!=)"), " == "),
+    ("relational", re.compile(r" <= "), " < "),
+    ("relational", re.compile(r" < "), " <= "),
+    ("relational", re.compile(r" >= "), " > "),
+    ("relational", re.compile(r" > "), " >= "),
+    ("boolean", re.compile(r" && "), " || "),
+    ("boolean", re.compile(r" \|\| "), " && "),
+    ("boolean", re.compile(r" and "), " or "),
+    ("boolean", re.compile(r" or "), " and "),
+    ("boolean", re.compile(r"\btrue\b"), "false"),
+    ("boolean", re.compile(r"\bfalse\b"), "true"),
+    ("arithmetic", re.compile(r" \+ "), " - "),
+    ("arithmetic", re.compile(r" - "), " + "),
+    ("arithmetic", re.compile(r" \* "), " + "),
+]
+
+
+def bound_fn_line_set(source: str, fn_names: Set[str]) -> Set[int]:
+    lines = source.splitlines()
+    prioritized: Set[int] = set()
+    if not fn_names:
+        return prioritized
+    fn_pats = [
+        re.compile(r"\b(?:function|const|let|var|def|defp)\s+" + re.escape(fn) + r"\b")
+        for fn in fn_names
+    ]
+    in_target = False
+    remaining = 0
+    for idx, line in enumerate(lines, start=1):
+        if any(p.search(line) for p in fn_pats):
+            in_target = True
+            remaining = 45
+        elif in_target and re.match(r"^(?:export\s+(?:const|function|async\s+function)|def\s+|defp\s+)", line):
+            in_target = False
+        if in_target:
+            prioritized.add(idx)
+            remaining -= 1
+            if remaining <= 0:
+                in_target = False
+    return prioritized
+
+
+def generate_mutants(source: str, suffix: str, fn_names: Set[str], max_mutants: int) -> List[Dict[str, Any]]:
+    spans = extract_executable_spans(source, suffix)
+    prioritized_lines = bound_fn_line_set(source, fn_names)
+    lines = source.splitlines()
+
+    by_cat: Dict[str, List[Dict[str, Any]]] = {"equality": [], "relational": [], "boolean": [], "arithmetic": []}
+    seen_offsets: Set[Tuple[int, str]] = set()
+
+    for line_no, span_start, span_end, span_text in spans:
+        is_prio = 0 if line_no in prioritized_lines else 1
+        line_snippet = lines[line_no - 1].strip() if 0 <= line_no - 1 < len(lines) else span_text.strip()
+        for cat, pat, repl in MUTATION_RULES:
+            for m in pat.finditer(span_text):
+                if cat == "arithmetic":
+                    if (m.start() == 0 and span_start > 0 and source[span_start - 1] in ('"', "'", "`")) or (
+                        m.end() == len(span_text) and span_end < len(source) and source[span_end] in ('"', "'", "`")
+                    ):
+                        continue
+                abs_start = span_start + m.start()
+                abs_end = span_start + m.end()
+                key = (abs_start, repl)
+                if key in seen_offsets:
+                    continue
+                seen_offsets.add(key)
+                mutated_src = source[:abs_start] + repl + source[abs_end:]
+                by_cat[cat].append(
+                    {
+                        "category": cat,
+                        "line": line_no,
+                        "desc": f"{m.group(0).strip()} -> {repl.strip()}",
+                        "snippet": line_snippet,
+                        "source": mutated_src,
+                        "prio": is_prio,
+                    }
+                )
+
+    for cat_list in by_cat.values():
+        cat_list.sort(key=lambda item: (item["prio"], item["line"]))
+
+    selected: List[Dict[str, Any]] = []
+    cats = ["equality", "relational", "boolean", "arithmetic"]
+    idx = 0
+    while len(selected) < max_mutants:
+        added = False
+        for c in cats:
+            if idx < len(by_cat[c]):
+                selected.append(by_cat[c][idx])
+                added = True
+                if len(selected) >= max_mutants:
+                    break
+        if not added:
+            break
+        idx += 1
+    return selected
+
+
+def run_mutation_check(
+    cwd: Path,
+    cfg: Dict[str, Any],
+    lang: str,
+    host_proc: Optional[subprocess.Popen[str]],
+    baseline_cases: Dict[str, List[Tuple[List[Any], Any]]],
+    args: argparse.Namespace,
+) -> int:
+    bindings_cfg = cfg.get("bindings") or []
+    file_to_bindings: Dict[Path, List[Dict[str, Any]]] = {}
+    for b in bindings_cfg:
+        src_path = locate_host_source(cwd, b, lang)
+        if src_path is None:
+            if lang == "custom":
+                print(f"[WARN] Skipping mutation check for {b['lean']}: set \"source\" on binding for hostCommand.")
+            else:
+                print(f"[WARN] Skipping mutation check for {b['lean']}: could not locate host source file.")
+            continue
+        file_to_bindings.setdefault(src_path, []).append(b)
+
+    if not file_to_bindings:
+        print("Mutation check: 0/0 tested (no host source files located).")
+        return 0
+
+    tested = 0
+    killed = 0
+    survived = 0
+    compile_errors = 0
+
+    for src_path, file_bindings in file_to_bindings.items():
+        orig_source = src_path.read_text(encoding="utf-8")
+        fn_names: Set[str] = set()
+        for b in file_bindings:
+            h = str(b.get("host", ""))
+            if "#" in h:
+                fn_names.add(h.split("#", 1)[1])
+            elif "/" in h:
+                fn_names.add(h.rsplit("/", 1)[0].rsplit(".", 1)[-1])
+            else:
+                fn_names.add(h)
+
+        mutants = generate_mutants(orig_source, src_path.suffix, fn_names, args.max_mutants)
+        if not mutants:
+            continue
+
+        rel_src = str(src_path.relative_to(cwd)) if src_path.is_relative_to(cwd) else str(src_path)
+        for m_idx, mutant in enumerate(mutants, start=1):
+            tmp_mutant_path: Optional[Path] = None
+            try:
+                if lang in {"typescript", "elixir"}:
+                    assert host_proc is not None and host_proc.stdin is not None
+                    if lang == "typescript":
+                        tmp_mutant_path = src_path.parent / f".ldd_mutant_{os.getpid()}_{m_idx}{src_path.suffix}"
+                        tmp_mutant_path.write_text(mutant["source"], encoding="utf-8")
+                        load_req = {"cmd": "load_mutant", "origPath": str(src_path), "mutantPath": str(tmp_mutant_path)}
+                    else:
+                        fd, tmp_ex = tempfile.mkstemp(prefix="ldd_mutant_", suffix=".ex")
+                        os.close(fd)
+                        tmp_mutant_path = Path(tmp_ex)
+                        tmp_mutant_path.write_text(mutant["source"], encoding="utf-8")
+                        load_req = {"cmd": "load_mutant", "mutantPath": str(tmp_mutant_path)}
+
+                    host_proc.stdin.write(json.dumps(load_req) + "\n")
+                    host_proc.stdin.flush()
+                    load_resp, load_err = read_host_json_line(host_proc, f"load_mutant {rel_src}:{mutant['line']}")
+                    if load_resp is None or not load_resp.get("ok"):
+                        compile_errors += 1
+                        continue
+
+                    mutant_killed = False
+                    kill_detail = ""
+                    for b in file_bindings:
+                        lean_fn = b["lean"]
+                        for case_idx, (case_args, expected_val) in enumerate(baseline_cases.get(lean_fn, []), start=1):
+                            eval_req = {"id": case_idx, "fn": lean_fn, "args": case_args}
+                            host_proc.stdin.write(json.dumps(eval_req) + "\n")
+                            host_proc.stdin.flush()
+                            eval_resp, eval_err = read_host_json_line(host_proc, f"mutant {lean_fn}#{case_idx}")
+                            if eval_resp is None or not eval_resp.get("ok"):
+                                mutant_killed = True
+                                kill_detail = f"error on {lean_fn} case #{case_idx}"
+                                break
+                            if eval_resp["result"] != expected_val:
+                                mutant_killed = True
+                                kill_detail = f"{lean_fn} case #{case_idx}"
+                                break
+                        if mutant_killed:
+                            break
+                else:
+                    # custom hostCommand with explicit "source"
+                    src_path.write_text(mutant["source"], encoding="utf-8")
+                    custom_proc, custom_tmp, custom_err = start_host_runner(cwd, cfg, {"functions": []})
+                    if custom_proc is None:
+                        if custom_tmp and custom_tmp.exists():
+                            custom_tmp.unlink()
+                        compile_errors += 1
+                        continue
+                    try:
+                        assert custom_proc.stdin is not None
+                        mutant_killed = False
+                        kill_detail = ""
+                        for b in file_bindings:
+                            lean_fn = b["lean"]
+                            for case_idx, (case_args, expected_val) in enumerate(baseline_cases.get(lean_fn, []), start=1):
+                                eval_req = {"id": case_idx, "fn": lean_fn, "args": case_args}
+                                custom_proc.stdin.write(json.dumps(eval_req) + "\n")
+                                custom_proc.stdin.flush()
+                                eval_resp, _ = read_host_json_line(custom_proc, f"mutant {lean_fn}#{case_idx}")
+                                if eval_resp is None or not eval_resp.get("ok"):
+                                    mutant_killed = True
+                                    kill_detail = f"error on {lean_fn} case #{case_idx}"
+                                    break
+                                if eval_resp["result"] != expected_val:
+                                    mutant_killed = True
+                                    kill_detail = f"{lean_fn} case #{case_idx}"
+                                    break
+                            if mutant_killed:
+                                break
+                    finally:
+                        try:
+                            if custom_proc.stdin:
+                                custom_proc.stdin.close()
+                        except OSError:
+                            pass
+                        try:
+                            custom_proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            custom_proc.kill()
+                        if custom_tmp and custom_tmp.exists():
+                            custom_tmp.unlink()
+                        src_path.write_text(orig_source, encoding="utf-8")
+
+                tested += 1
+                if mutant_killed:
+                    killed += 1
+                    print(f"  [KILLED]   {rel_src}:{mutant['line']} ({mutant['desc']}) via {kill_detail}")
+                else:
+                    survived += 1
+                    print(f"  [SURVIVED] {rel_src}:{mutant['line']} ({mutant['desc']}): {mutant['snippet']}")
+            finally:
+                if tmp_mutant_path and tmp_mutant_path.exists():
+                    tmp_mutant_path.unlink()
+                if lang == "custom" and src_path.read_text(encoding="utf-8") != orig_source:
+                    src_path.write_text(orig_source, encoding="utf-8")
+
+        if lang in {"typescript", "elixir"} and host_proc is not None and host_proc.stdin is not None:
+            restore_req = (
+                {"cmd": "load_mutant", "origPath": str(src_path), "mutantPath": str(src_path)}
+                if lang == "typescript"
+                else {"cmd": "load_mutant", "mutantPath": str(src_path)}
+            )
+            host_proc.stdin.write(json.dumps(restore_req) + "\n")
+            host_proc.stdin.flush()
+            read_host_json_line(host_proc, f"restore {rel_src}")
+
+    print(
+        f"Mutation check: {killed}/{tested} killed"
+        + (f" ({survived} survived" if survived else " (0 survived")
+        + (f", {compile_errors} compile errors)" if compile_errors else ")")
+    )
+    if tested > 0 and killed == 0:
+        return fail("Mutation check killed 0 mutants; check bindings or test coverage.")
+    if args.strict_mutate and survived > 0:
+        return fail(f"Mutation check failed (--strict-mutate): {survived} mutant(s) survived.")
+    return 0
+
+
 def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: argparse.Namespace) -> int:
     formal_dir = cwd / cfg.get("formalDir", "formal")
     reflection, r_err = reflect_bindings(cwd, cfg, lake_bin)
     if reflection is None:
         return fail(r_err)
+
+    lang, lang_err = infer_lang(cfg)
+    if lang_err or not lang:
+        return fail(lang_err or "Cannot determine host language.")
 
     runner_path = formal_dir / ".lake" / "ldd_runner.lean"
     generate_lean_runner(reflection, runner_path)
@@ -985,11 +1451,13 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
         assert host_proc.stdin is not None and host_proc.stdout is not None
 
         total_checked = 0
+        baseline_cases: Dict[str, List[Tuple[List[Any], Any]]] = {}
         for fn_schema in reflection["functions"]:
             fname = fn_schema["name"]
             all_cases = generate_cases_for_fn(fn_schema, args.cases, args.seed)
             indices = [args.case - 1] if args.case is not None else list(range(len(all_cases)))
             results: List[Any] = []
+            fn_baseline: List[Tuple[List[Any], Any]] = []
 
             for idx in indices:
                 if idx < 0 or idx >= len(all_cases):
@@ -1009,19 +1477,11 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
                     err_s = lean_proc.stderr.read() if lean_proc.stderr else ""
                     return fail(f"Lean runner exited unexpectedly at {fname} case #{case_num}: {err_s}")
 
-                host_line = ""
-                while True:
-                    raw_host_line = host_proc.stdout.readline()
-                    if not raw_host_line:
-                        err_s = host_proc.stderr.read() if host_proc.stderr else ""
-                        return fail(f"Host runner exited unexpectedly at {fname} case #{case_num}: {err_s}")
-                    stripped_host = raw_host_line.strip()
-                    if stripped_host.startswith("LDD_JSON:"):
-                        host_line = stripped_host[len("LDD_JSON:"):]
-                        break
+                host_resp, host_read_err = read_host_json_line(host_proc, f"{fname} case #{case_num}")
+                if host_resp is None:
+                    return fail(host_read_err)
 
                 lean_resp = json.loads(lean_line)
-                host_resp = json.loads(host_line)
 
                 if lean_resp.get("id") != case_num or not lean_resp.get("ok"):
                     return fail(f"Lean error on {fname} case #{case_num}: {lean_resp}")
@@ -1039,13 +1499,38 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
                     return 1
 
                 results.append(lean_val)
+                if args.mutate and len(fn_baseline) < 400:
+                    fn_baseline.append((case_args, lean_val))
                 total_checked += 1
 
+            baseline_cases[fname] = fn_baseline
             cov = summarize_return_coverage(fn_schema["returnType"], results)
             cov_str = f" [{'; '.join(cov)}]" if cov else ""
             print(f"✓ Auto-fuzz parity passed: {fname} ({len(indices)}/{len(indices)} cases, seed={args.seed}){cov_str}")
+            if args.case is None and args.cases >= 20:
+                uncovered = find_uncovered_variants(fn_schema["returnType"], results)
+                if uncovered:
+                    print(f"[WARN] Uncovered return variant(s) in {fname}: {', '.join(uncovered)}")
 
         print(f"All LDD auto-fuzz checks passed ({total_checked} total evaluations).")
+
+        if args.mutate:
+            try:
+                if lean_proc.stdin:
+                    lean_proc.stdin.close()
+                lean_proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                lean_proc.kill()
+            if lang == "custom":
+                try:
+                    if host_proc.stdin:
+                        host_proc.stdin.close()
+                    host_proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    host_proc.kill()
+                return run_mutation_check(cwd, cfg, lang, None, baseline_cases, args)
+            return run_mutation_check(cwd, cfg, lang, host_proc, baseline_cases, args)
+
         return 0
     finally:
         for p in (lean_proc, host_proc):
@@ -1073,148 +1558,54 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return fail(f"Toolchain sync failed: {sync_msg}")
 
     formal_dir = cwd / cfg.get("formalDir", "formal")
-    has_bindings = bool(cfg.get("bindings"))
+    lake_bin = resolve_lake_binary(formal_dir)
+    if not lake_bin:
+        return fail("`ldd verify` requires Lean 4 `lake`.")
 
-    if has_bindings:
-        lake_bin = resolve_lake_binary(formal_dir)
-        if not lake_bin:
-            return fail("`ldd verify` with auto-fuzzing requires Lean 4 `lake`.")
-        if not args.skip_audit:
-            audit_rc = cmd_audit(argparse.Namespace(update_lock=False, json=False))
-            if audit_rc != 0:
-                return audit_rc
-        return run_auto_fuzz_verify(cwd, cfg, lake_bin, args)
+    if not args.skip_audit:
+        audit_rc = run_audit_and_lock(cwd, cfg, lake_bin, update_lock=args.update_lock, quiet=False)
+        if audit_rc != 0:
+            return audit_rc
 
-    # Brownfield verifyCommand / liveVerifyCommand path (e.g. gbad)
-    if args.live:
-        lake_bin = resolve_lake_binary(formal_dir)
-        if not lake_bin:
-            return fail("`ldd verify --live` requires Lean 4 `lake`, which was not found.")
-        if not args.skip_audit:
-            audit_rc = cmd_audit(argparse.Namespace(update_lock=False, json=False))
-            if audit_rc != 0:
-                return audit_rc
-        cmd = cfg.get("liveVerifyCommand") or cfg.get("verifyCommand")
-        if not cmd:
-            return fail("No liveVerifyCommand or verifyCommand configured in ldd.json.")
-        print("Mode: live (Lean kernel audit + brownfield verifier)")
-        res = subprocess.run(cmd, cwd=str(cwd), shell=True)
-        return res.returncode
+    bindings = cfg.get("bindings") or []
+    if not bindings:
+        if args.update_lock:
+            return 0
+        return fail("No bindings configured in ldd.json.")
 
-    cmd = cfg.get("verifyCommand")
-    if not cmd:
-        return fail("No bindings or verifyCommand configured in ldd.json.")
-    print("Mode: brownfield verifyCommand")
-    res = subprocess.run(cmd, cwd=str(cwd), shell=True)
-    return res.returncode
-
-
-def cmd_doctor(args: argparse.Namespace) -> int:
-    cwd = Path.cwd()
-    checks: List[Dict[str, Any]] = []
-
-    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    checks.append({"name": "python3", "ok": sys.version_info >= (3, 9), "detail": py_ver})
-
-    formal_probe = (cwd / "formal") if (cwd / "formal").exists() else cwd
-    lake_bin = resolve_lake_binary(formal_probe)
-    lake_detail = "not found"
-    if lake_bin:
-        res = subprocess.run(
-            [lake_bin, "--version"],
-            cwd=str(formal_probe),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        lake_detail = f"{lake_bin} ({res.stdout.strip()})"
-    checks.append({"name": "lake", "ok": lake_bin is not None, "detail": lake_detail})
-
-    cfg, cfg_err = load_config(cwd)
-    checks.append({"name": "ldd.json", "ok": cfg is not None, "detail": cfg_err or "schemaVersion=1 valid"})
-
-    if cfg is not None:
-        formal_dir = cwd / cfg.get("formalDir", "formal")
-        tc_path = formal_dir / "lean-toolchain"
-        checks.append({
-            "name": "lean-toolchain",
-            "ok": tc_path.exists(),
-            "detail": tc_path.read_text(encoding="utf-8").strip() if tc_path.exists() else f"missing {tc_path}",
-        })
-        sync_ok, sync_msg = check_toolchain_sync(cwd, cfg)
-        checks.append({"name": "toolchainSync", "ok": sync_ok, "detail": sync_msg})
-
-        lock_path = cwd / cfg.get("lockFile", "formal/theorems.lock.json")
-        checks.append({
-            "name": "lockFile",
-            "ok": lock_path.exists(),
-            "optional": True,
-            "detail": str(lock_path) if lock_path.exists() else "not created yet (run `ldd audit --update-lock`)",
-        })
-
-    node_bin = shutil.which("node") or (str(Path.home() / ".asdf" / "shims" / "node") if (Path.home() / ".asdf" / "shims" / "node").exists() else None)
-    mix_bin = shutil.which("mix")
-    checks.append({
-        "name": "hostRuntimes",
-        "ok": bool(node_bin or mix_bin),
-        "detail": f"node={node_bin or 'none'}, mix={mix_bin or 'none'}",
-    })
-
-    required_ok = all(c["ok"] for c in checks if not c.get("optional"))
-    if args.json:
-        print(json.dumps({"ok": required_ok, "checks": checks}, indent=2))
-        return 0 if required_ok else 1
-
-    print(f"LDD Doctor: {'OK' if required_ok else 'ISSUES FOUND'}")
-    for c in checks:
-        tag = "PASS" if c["ok"] else ("WARN" if c.get("optional") else "FAIL")
-        print(f"  [{tag}] {c['name']}: {c['detail']}")
-    return 0 if required_ok else 1
+    return run_auto_fuzz_verify(cwd, cfg, lake_bin, args)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ldd", description="Lean-Driven Development (LDD) CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Bootstrap a minimal Lean 4 + host LDD workspace")
-    p_init.add_argument("--lang", choices=["typescript", "elixir"], required=True)
+    p_init = sub.add_parser("init", help="Idempotently initialize Lean 4 + LDD config (or --example)")
     p_init.add_argument("--project-name", default=None)
+    p_init.add_argument("--formal-dir", default="formal")
+    p_init.add_argument("--example", choices=["typescript", "elixir"], default=None)
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=cmd_init)
 
-    p_adopt = sub.add_parser("adopt", help="Create ldd.json for an existing Lean 4 repo without overwriting files")
-    p_adopt.add_argument("--formal-dir", default="formal")
-    p_adopt.add_argument("--audit-modules", nargs="*", default=None)
-    p_adopt.add_argument("--verify-cmd", default=None)
-    p_adopt.add_argument("--live-verify-cmd", default=None)
-    p_adopt.add_argument("--toolchain-sync", action="store_true")
-    p_adopt.add_argument("--force", action="store_true")
-    p_adopt.set_defaults(func=cmd_adopt)
-
-    p_audit = sub.add_parser("audit", help="Build Lean modules and run kernel axiom/implemented_by/lockfile audit")
-    p_audit.add_argument("--update-lock", action="store_true")
-    p_audit.add_argument("--json", action="store_true")
-    p_audit.set_defaults(func=cmd_audit)
-
-    p_sample = sub.add_parser("sample", help="Evaluate Lean spec on boundary or --input scenarios for sign-off")
+    p_sample = sub.add_parser("sample", help="Kernel-audit and evaluate Lean spec on boundary or --input scenarios")
     p_sample.add_argument("--count", type=int, default=8)
     p_sample.add_argument("--seed", type=int, default=20261211)
-    p_sample.add_argument("--fn", default=None)
+    p_sample.add_argument("--fn", default=None, help="Lean function to sample (e.g. MyApp.Policy.decide)")
     p_sample.add_argument("--input", action="append", default=None, help="JSON input value (repeatable)")
     p_sample.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_sample.add_argument("--skip-audit", action="store_true")
     p_sample.set_defaults(func=cmd_sample)
 
-    p_verify = sub.add_parser("verify", help="Run kernel audit and type-driven differential auto-fuzzing")
+    p_verify = sub.add_parser("verify", help="Run kernel audit, type-driven differential auto-fuzzing, and optional --mutate")
     p_verify.add_argument("--cases", type=int, default=2000)
     p_verify.add_argument("--seed", type=int, default=20261211)
     p_verify.add_argument("--case", type=int, default=None)
+    p_verify.add_argument("--mutate", action="store_true", help="Run automated host-code mutation check")
+    p_verify.add_argument("--max-mutants", type=int, default=12)
+    p_verify.add_argument("--strict-mutate", action="store_true", help="Fail if any mutant survives")
+    p_verify.add_argument("--update-lock", action="store_true", help="Create or update formal/theorems.lock.json")
     p_verify.add_argument("--skip-audit", action="store_true")
-    p_verify.add_argument("--live", action="store_true")
     p_verify.set_defaults(func=cmd_verify)
-
-    p_doctor = sub.add_parser("doctor", help="Inspect toolchain, manifest, and runtime readiness")
-    p_doctor.add_argument("--json", action="store_true")
-    p_doctor.set_defaults(func=cmd_doctor)
 
     return parser
 

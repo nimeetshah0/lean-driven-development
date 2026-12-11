@@ -1,8 +1,8 @@
 {
   "name": "lean-driven-development",
   "displayName": "Lean-Driven Development",
-  "version": "0.2.1",
-  "description": "Spec-first Lean 4 verification, kernel auditing, and cross-language conformance for TypeScript and Elixir business logic.",
+  "version": "0.3.0",
+  "description": "Spec-first Lean 4 verification, kernel auditing, and type-driven differential auto-fuzzing for TypeScript, Elixir, and any host language.",
   "author": {
     "name": "Nimeet Shah",
     "url": "https://github.com/nimeetshah0"
@@ -13,6 +13,6 @@
   "suggestedPrompts": [
     "Bootstrap Lean-Driven Development in this repository",
     "Triage whether this ticket belongs in Lean 4 and interview me for the rules",
-    "Run ldd audit and verify conformance against the Lean oracle"
+    "Run ldd sample and ldd verify --mutate against the Lean oracle"
   ]
 }
