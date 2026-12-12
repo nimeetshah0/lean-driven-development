@@ -4,6 +4,33 @@
 
 Spec-first Lean 4 verification, kernel auditing, and type-driven differential auto-fuzzing for TypeScript, Elixir, and any host language (`hostCommand`).
 
+## Engineer Workflow
+
+```mermaid
+flowchart TD
+    A["New ticket or rule change"] --> B{"Pure, discrete, high-consequence decision or state core?"}
+    B -- "No (UI, I/O, CRUD, floats)" --> C["Use standard unit or property tests (skip Lean)"]
+    B -- "Yes" --> D{"ldd.json exists in repo?"}
+    D -- "No" --> E["Run ldd init (once per repo)"]
+    E --> F["Clarify boundaries, precedence & safety invariants"]
+    D -- "Yes" --> F
+    F --> G["Write formal/<Namespace>/<Flow>.lean (types, decision fn, safety theorems)"]
+    G --> H["Run ldd sample --fn ... --json (lake build + kernel audit + concrete scenarios)"]
+    H --> I{"HUMAN GATE: Reviewer approves Plain-English Scenario Walkthrough?"}
+    I -- "Needs rule change" --> G
+    I -- "Approved" --> J["Implement pure host code (TS / Elixir / hostCommand) + 1-line binding in ldd.json"]
+    J --> K["Run ldd verify (kernel audit + 2,000+ output-guided fuzz cases)"]
+    K --> L{"Parity & coverage pass?"}
+    L -- "Mismatch" --> M["Fix host code (do not alter approved spec without re-running Step 2)"]
+    M --> K
+    L -- "Thin coverage (<1%)" --> N["Add seedInputs in ldd.json"]
+    N --> K
+    L -- "Pass" --> O{"New binding or first adoption?"}
+    O -- "Yes" --> P["Run ldd verify --mutate (verify mutants killed; inspect survivors)"]
+    P --> Q["Open PR (CI runs ldd verify gate)"]
+    O -- "No" --> Q
+```
+
 ## How It Works
 
 You write **only** three things: a pure Lean spec (`formal/<Namespace>/<Flow>.lean`), a pure host function, and a 1-line binding in `ldd.json` (`{"bindings": [{"lean": "...", "host": "..."}]}`):
