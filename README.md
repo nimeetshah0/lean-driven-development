@@ -84,12 +84,27 @@ Then install `lean-driven-development` from the Codex plugin directory (`/plugin
 Install into `~/.gemini/config/plugins/lean-driven-development/` (or run `agy plugin install https://github.com/nimeetshah0/lean-driven-development`).
 
 ### Optional Companion: Lean LSP (Faster Proof Iteration)
-Not required, but adding [`lean-lsp-mcp`](https://github.com/oOo0oOo/lean-lsp-mcp) gives agents live sub-second goal-state feedback instead of full `lake build` retries while writing proofs:
-```bash
-# Claude Code
-claude mcp add lean-lsp -- uvx lean-lsp-mcp
-```
-Works with any MCP-compatible harness via `uvx lean-lsp-mcp` (requires [`uv`](https://docs.astral.sh/uv/)).
+Not required, but adding [`lean-lsp-mcp`](https://github.com/oOo0oOo/lean-lsp-mcp) (requires [`uv`](https://docs.astral.sh/uv/)) gives agents live sub-second goal-state feedback instead of full `lake build` retries while writing proofs:
+
+- **Claude Code:**
+  ```bash
+  claude mcp add lean-lsp -- uvx lean-lsp-mcp
+  ```
+- **OpenAI Codex** (updates `~/.codex/config.toml`; check with `/mcp`):
+  ```bash
+  codex mcp add lean-lsp -- uvx lean-lsp-mcp
+  ```
+- **Antigravity:** add to `~/.gemini/config/mcp_config.json` (inspect under **Additional Options (...) > MCP Servers**):
+  ```json
+  {
+    "mcpServers": {
+      "lean-lsp": {
+        "command": "uvx",
+        "args": ["lean-lsp-mcp"]
+      }
+    }
+  }
+  ```
 
 ## Quickstart
 
