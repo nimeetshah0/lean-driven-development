@@ -9,7 +9,7 @@ Spec-first Lean 4 verification, kernel auditing, and type-driven differential au
 ```mermaid
 flowchart TD
     A["New ticket or rule change"] --> B{"Pure, discrete, high-consequence decision or state core?"}
-    B -- "No (UI, I/O, CRUD, floats)" --> C["Use standard unit or property tests (skip Lean)"]
+    B -- "No (UI, I/O, CRUD, floats, concurrency/TLA+)" --> C["Use unit/property tests (or TLA+/Quint for async races)"]
     B -- "Yes" --> D{"ldd.json exists in repo?"}
     D -- "No" --> E["Run ldd init (once per repo)"]
     E --> F["Clarify boundaries, precedence & safety invariants"]
@@ -37,7 +37,7 @@ You write **only** three things: a pure Lean spec (`formal/<Namespace>/<Flow>.le
 
 1. **Triage & Clarify (`SKILL.md`):** Decide if Lean is justified, then clarify boundaries, precedence, and invariants.
 2. **Pure Lean Spec & Non-Engineer Walkthrough (`ldd sample`):** Runs `lake build` + kernel audit (`ldd-audit.lean` checks axioms, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`/`opaque`), then evaluates boundary and custom `--input` scenarios through compiled Lean. The agent turns the results into a plain-English walkthrough and **waits for explicit human approval** before any host code is written.
-3. **Output-Guided Auto-Fuzzing (`ldd verify`):** Audits Lean, then reflects parameter/return types plus integer and string literal constants (`ldd-reflect.lean`). It generates a temporary Lean runner and runs output-guided evolutionary fuzzing with per-case shared value pools across 2,000+ inputs, against both Lean and your host function. Hosts: TypeScript via `node`, Elixir via `mix run --no-start`, or any language via `hostCommand`. Emits uncovered/thin-coverage warnings and supports optional `"seedInputs"` per binding in `ldd.json`.
+3. **Output-Guided Auto-Fuzzing (`ldd verify`):** Audits Lean, reflects parameter/return types plus integer and string literal constants (`ldd-reflect.lean`), generates a temporary Lean runner, and runs output-guided evolutionary fuzzing with per-case shared value pools across 2,000+ inputs, against both Lean and your host function. Hosts: TypeScript via `node`, Elixir via `mix run --no-start`, or any language via `hostCommand`. Emits uncovered/thin-coverage warnings, suggests promoting caught counterexamples into `"seedInputs"`, and supports `--markdown` for a copy-pasteable PR verification summary.
 4. **Automated Mutation Check (`ldd verify --mutate`):** Mutates the bound host source and checks that the fuzz corpus kills each mutant (`--strict-mutate` fails on any survivor). File handling depends on the host:
    - **TypeScript:** each mutant is a short-lived `.ldd_mutant_*` copy written next to the original (so relative imports resolve) and deleted right after. The original file is never modified.
    - **Elixir:** mutants are compiled from a temp file in the system temp directory. The original file is never modified.
@@ -50,7 +50,7 @@ Agent guardrails (skill + `rules/AGENTS.md`):
 ## Requirements
 
 - **Python ≥ 3.9** (runs `bin/ldd` → `scripts/ldd.py`)
-- **Lean 4 + `lake`** (via `elan`, `asdf`, `mise`, or Homebrew). `ldd init` pins your local Lean version in `formal/lean-toolchain`. Tested with `leanprover/lean4:v4.36.0`.
+- **Lean 4 + `lake`** (via `elan`, `asdf`, `mise`, or Homebrew). `ldd init` pins your local Lean version in `formal/lean-toolchain`. Tested with `leanprover/lean4:v4.36.0`. Optional companion: a Lean LSP server/plugin (such as `project-numina/lean-lsp-mcp` or `jcreinhold/lean-lsp-plugin`) gives agents sub-second goal-state feedback while writing proofs.
 - **TypeScript hosts:** Node ≥ 22.18 (native type-stripping). Host files must use erasable TypeScript syntax (no `enum`/`namespace`) and explicit `.ts` relative imports; path aliases are not resolved.
 - **Elixir hosts:** Elixir + Mix (OTP 27 `:json`, or the `Jason` dependency on older OTP).
 - **Other hosts:** any command set as top-level `"hostCommand"` in `ldd.json`.
@@ -88,7 +88,7 @@ Install into `~/.gemini/config/plugins/lean-driven-development/` (or run `agy pl
 ```bash
 /path/to/plugin/bin/ldd init                     # or: ldd init --example typescript|elixir
 /path/to/plugin/bin/ldd sample --fn MyApp.Mod.fn
-/path/to/plugin/bin/ldd verify --mutate
+/path/to/plugin/bin/ldd verify --mutate --markdown
 ```
 
 ## License

@@ -16,7 +16,7 @@ Write pure business-logic specs in Lean 4 first, get a human to sign off concret
 
 ## Step 1: Triage & Clarify
 
-Use LDD **only** for a small, pure, discrete, high-consequence decision or state-machine core (billing, pricing, quotas, permissions, entitlements, routing/eligibility, counters, reconciliation). Skip Lean for UI, I/O, CRUD plumbing, formatting, or floating-point math; use host unit/property tests for those.
+Use LDD **only** for a small, pure, discrete, high-consequence decision or state-machine core (billing, pricing, quotas, permissions, entitlements, routing/eligibility, counters, reconciliation). Skip Lean for UI, I/O, CRUD plumbing, formatting, floating-point math, or **async concurrency / distributed race conditions** (use host unit/property tests, or TLA+/Quint model checking for concurrency/interleavings).
 
 - Supported auto-fuzz types: `Int`, `Nat`, `Bool`, `String`, `Option`, `List`, `Array`, `structure`, nullary `inductive` enums (Lean 4 core/`Std` only, no `Mathlib`).
 - Run `ldd init` if `ldd.json` is missing.
@@ -28,7 +28,7 @@ Write pure types, decision functions, and universal safety theorems about the bo
 - **One shared `formal/` Lake project per repo:** never create per-flow subprojects (`formal/<flow>/lakefile.toml`, `lean-toolchain`, `README.md`, or root barrel files). Put each new flow in **one** `.lean` file (only split if >350 lines).
 - **Namespace = path:** `<Namespace>` must be the library named in `formal/lakefile.toml` (`globs = ["<Namespace>.+"]`); files outside `formal/<Namespace>/` are not built. Declare `namespace <Namespace>.<Flow>` so a binding `<Namespace>.<Flow>.fn` maps to module `<Namespace>.<Flow>`.
 - **Minimal spec boundary:** Model only the core decision/state-machine functions and only fields the rules actually inspect (keep pass-through IDs/metadata and trivial helpers in the host shell + unit tests). Omit unused `deriving` clauses (`Repr` is not needed by `ldd`).
-- **High-value, compact proofs:** Prove cross-cutting safety invariants (bounds, monotonicity, order independence, never-violated policies); skip single-`if` branch-echo lemmas. Prefer short tactics (`decide`, `simp [fn]; split <;> omega`, `grind`) over verbose manual `by_cases` scripts.
+- **High-value, compact proofs:** Prove the **hardest** cross-cutting safety invariant first (bounds, monotonicity, order independence, never-violated policies) so spec flaws fail early; skip single-`if` branch-echo lemmas. Once green, do a quick proof-golf pass (`decide`, `simp [fn]; split <;> omega`, `grind`). If a Lean LSP server (`lean-lsp-mcp` / `lean-lsp-plugin`) is available, use it for live goal-state feedback instead of repeated full builds.
 
 1. Run `ldd sample --fn <Namespace.Flow.fn> --json` (add `--input '<json>'` for tricky scenarios). It runs `lake build` + kernel audit automatically; audit warnings (e.g. `nat_saturating_sub`) appear on stderr, so read them. Never hand-simulate Lean outputs.
 2. Translate the results into a **Plain-English Scenario Walkthrough** a non-engineer can read. Use no code jargon, function or theorem names, internal tags, raw JSON, or `"same as #2"` back-references. Use everyday units (`"$100"`, not `10000` cents):
@@ -42,11 +42,11 @@ Isolate pure logic in an I/O-free file (Functional Core / Imperative Shell), add
 ```json
 { "bindings": [{ "lean": "MyApp.Policy.decide", "host": "src/policy.ts#decide" }] }
 ```
-Run `ldd verify` until green. It kernel-audits Lean and runs output-guided evolutionary fuzzing over 2,000+ boundary, shared-ID, and mutated inputs against both Lean and host. If it reports uncovered or thin (`<1%`) coverage on a narrow precondition, add `"seedInputs": [...]` to that binding.
+Run `ldd verify` until green. It kernel-audits Lean and runs output-guided evolutionary fuzzing over 2,000+ boundary, shared-ID, and mutated inputs against both Lean and host. If it reports uncovered or thin (`<1%`) coverage on a narrow precondition — or catches a real host bug — add the counterexample to `"seedInputs": [...]` on that binding as a permanent regression seed.
 
-## Step 4: Mutation Check (New Bindings)
+## Step 4: Mutation Check & PR Summary (New Bindings)
 
-On a brand-new binding or first adoption, run `ldd verify --mutate`. Treat `[SURVIVED]` mutants as missing coverage: add `seedInputs` or explain each survivor to the user.
+On a brand-new binding or first adoption, run `ldd verify --mutate --markdown` (prints a copy-pasteable PR summary). Treat `[SURVIVED]` mutants as missing coverage: add `seedInputs` or explain each survivor to the user.
 
 ## Evidence Rules (never bypass)
 

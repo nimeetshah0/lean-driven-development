@@ -589,6 +589,7 @@ def run_audit_and_lock(
     update_lock: bool = False,
     quiet: bool = False,
     extra_fns: Optional[List[str]] = None,
+    audit_out: Optional[Dict[str, Any]] = None,
 ) -> int:
     rc, report, stderr = run_kernel_audit(cwd, cfg, lake_bin, extra_fns=extra_fns)
     if report is None:
@@ -610,6 +611,15 @@ def run_audit_and_lock(
         print(f"  [VIOLATION:{v['kind']}] {v['decl']}: {v['detail']}", file=sys.stderr)
 
     lock_rel = cfg.get("lockFile", "formal/theorems.lock.json")
+    if audit_out is not None:
+        audit_out.update(
+            {
+                "modules": report.get("modules", []),
+                "theoremCount": report.get("theoremCount", 0),
+                "warnings": len(report.get("warnings", [])),
+                "lockChecked": (cwd / lock_rel).exists(),
+            }
+        )
     if update_lock and report.get("ok"):
         if not quiet:
             print(f"Updated theorem lockfile: {lock_rel}")
@@ -1834,9 +1844,10 @@ def run_mutation_check(
     bindings_path: Path,
     baseline_cases: Dict[str, List[Tuple[List[Any], Any]]],
     args: argparse.Namespace,
+    mut_out: Optional[Dict[str, Any]] = None,
 ) -> int:
     with TerminationGuard():
-        return _run_mutation_check(cwd, cfg, lang, host_holder, bindings_path, baseline_cases, args)
+        return _run_mutation_check(cwd, cfg, lang, host_holder, bindings_path, baseline_cases, args, mut_out)
 
 
 def _run_mutation_check(
@@ -1847,6 +1858,7 @@ def _run_mutation_check(
     bindings_path: Path,
     baseline_cases: Dict[str, List[Tuple[List[Any], Any]]],
     args: argparse.Namespace,
+    mut_out: Optional[Dict[str, Any]] = None,
 ) -> int:
     bindings_cfg = cfg.get("bindings") or []
     file_to_bindings: Dict[Path, List[Dict[str, Any]]] = {}
@@ -2010,6 +2022,15 @@ def _run_mutation_check(
         + (f" ({survived} survived" if survived else " (0 survived")
         + (f", {compile_errors} compile/runner errors)" if compile_errors else ")")
     )
+    if mut_out is not None:
+        mut_out.update(
+            {
+                "killed": killed,
+                "tested": tested,
+                "survived": survived,
+                "compileErrors": compile_errors,
+            }
+        )
     if total_mutants == 0:
         print("[WARN] No mutation operators matched in the located host source files; nothing was mutated.")
     if tested == 0 and compile_errors > 0:
@@ -2021,7 +2042,47 @@ def _run_mutation_check(
     return 0
 
 
-def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: argparse.Namespace) -> int:
+def format_pr_markdown(
+    audit_info: Optional[Dict[str, Any]],
+    fn_summaries: List[Dict[str, Any]],
+    mut_info: Optional[Dict[str, Any]],
+    args: argparse.Namespace,
+) -> str:
+    lines: List[str] = ["### LDD Verification Summary", ""]
+    if getattr(args, "skip_audit", False) or not audit_info:
+        lines.append("- **Lean Kernel Audit:** SKIPPED (`--skip-audit`)")
+    else:
+        mods = ", ".join(audit_info.get("modules", []))
+        lines.append(
+            f"- **Lean Kernel Audit:** PASS ({audit_info.get('theoremCount', 0)} theorems across {mods}; kernel-replayed)"
+        )
+
+    total_evals = sum(s["cases"] for s in fn_summaries)
+    if args.case is not None:
+        lines.append(f"- **Auto-Fuzz Parity:** SINGLE-CASE REPLAY (case #{args.case}, seed `{args.seed}`)")
+    else:
+        lines.append(f"- **Auto-Fuzz Parity:** PASS ({total_evals} evaluations, seed `{args.seed}`)")
+
+    if mut_info is not None:
+        lines.append(
+            f"- **Mutation Check:** {mut_info.get('killed', 0)}/{mut_info.get('tested', 0)} killed "
+            f"({mut_info.get('survived', 0)} survived)"
+        )
+
+    lines.extend(["", "| Binding | Cases | Buckets | Coverage |", "| --- | --- | --- | --- |"])
+    for s in fn_summaries:
+        cov_txt = "; ".join(s["coverage"]) if s["coverage"] else "—"
+        lines.append(f"| `{s['lean']}` → `{s['host']}` | {s['cases']} | {s['buckets']} | {cov_txt} |")
+    return "\n".join(lines)
+
+
+def run_auto_fuzz_verify(
+    cwd: Path,
+    cfg: Dict[str, Any],
+    lake_bin: str,
+    args: argparse.Namespace,
+    audit_info: Optional[Dict[str, Any]] = None,
+) -> int:
     formal_dir = cwd / cfg.get("formalDir", "formal")
     reflection, r_err = reflect_bindings(cwd, cfg, lake_bin)
     if reflection is None:
@@ -2057,6 +2118,7 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
         binding_by_lean = {b["lean"]: b for b in (cfg.get("bindings") or []) if b.get("lean")}
         total_checked = 0
         baseline_cases: Dict[str, List[Tuple[List[Any], Any]]] = {}
+        fn_summaries: List[Dict[str, Any]] = []
         for fn_schema in reflection["functions"]:
             fname = fn_schema["name"]
             params = fn_schema.get("params", [])
@@ -2179,6 +2241,11 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
                                 file=sys.stderr,
                             )
                         print(f"  {replay_hint}", file=sys.stderr)
+                        seed_val = case_args[0] if len(case_args) == 1 else case_args
+                        print(
+                            f"  seed:  add {json.dumps(seed_val)} to seedInputs for {fname} once fixed",
+                            file=sys.stderr,
+                        )
                         return 1
 
                     results.append(lean_val)
@@ -2227,6 +2294,16 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
 
             cov = summarize_return_coverage(ret_schema, results)
             cov_str = f" [{'; '.join(cov)}]" if cov else ""
+            host_label = binding_by_lean.get(fname, {}).get("host", "?")
+            fn_summaries.append(
+                {
+                    "lean": fname,
+                    "host": host_label,
+                    "cases": checked_for_fn,
+                    "buckets": len(corpus),
+                    "coverage": cov,
+                }
+            )
             print(
                 f"✓ Auto-fuzz parity passed: {fname} ({checked_for_fn}/{checked_for_fn} cases, "
                 f"seed={args.seed}, {len(corpus)} buckets){cov_str}"
@@ -2243,13 +2320,23 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
         else:
             print(f"All LDD auto-fuzz checks passed ({total_checked} total evaluations).")
 
+        mut_info: Optional[Dict[str, Any]] = None
         if args.mutate:
             lean_proc.close(timeout=5)
             if lang == "custom":
                 # hostCommand mutation spawns one fresh worker per mutant.
                 host_proc.close(timeout=5)
                 host_holder["host"] = None
-            return run_mutation_check(cwd, cfg, lang, host_holder, tmp_bindings_path, baseline_cases, args)
+            mut_info = {}
+            mut_rc = run_mutation_check(
+                cwd, cfg, lang, host_holder, tmp_bindings_path, baseline_cases, args, mut_out=mut_info
+            )
+            if mut_rc != 0:
+                return mut_rc
+
+        if getattr(args, "markdown", False):
+            print("")
+            print(format_pr_markdown(audit_info, fn_summaries, mut_info, args))
 
         return 0
     finally:
@@ -2279,8 +2366,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if not lake_bin:
         return fail("`ldd verify` requires Lean 4 `lake`.")
 
+    audit_info: Optional[Dict[str, Any]] = None
     if not args.skip_audit:
-        audit_rc = run_audit_and_lock(cwd, cfg, lake_bin, update_lock=args.update_lock, quiet=False)
+        audit_info = {}
+        audit_rc = run_audit_and_lock(
+            cwd, cfg, lake_bin, update_lock=args.update_lock, quiet=False, audit_out=audit_info
+        )
         if audit_rc != 0:
             return audit_rc
 
@@ -2307,7 +2398,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             return 0
         return fail("No bindings configured in ldd.json.")
 
-    return run_auto_fuzz_verify(cwd, cfg, lake_bin, args)
+    return run_auto_fuzz_verify(cwd, cfg, lake_bin, args, audit_info=audit_info)
 
 
 def positive_int(raw: str) -> int:
@@ -2362,6 +2453,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--strict-mutate", action="store_true", help="Fail if any mutant survives")
     p_verify.add_argument("--update-lock", action="store_true", help="Create or update formal/theorems.lock.json")
     p_verify.add_argument("--skip-audit", action="store_true")
+    p_verify.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Emit a copy-pasteable PR verification summary in Markdown",
+    )
     p_verify.add_argument(
         "--timeout",
         type=positive_float,

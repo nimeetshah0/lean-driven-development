@@ -66,11 +66,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.5.1", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.6.0", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.5.1", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.6.0", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -273,11 +273,18 @@ class TestLddPlugin(unittest.TestCase):
             tmp_dir = Path(tempfile.gettempdir())
             leak_globs = ("ldd_runner_*.lean", "ldd_bindings_*.json", "ldd_mutant_*.ex")
             before_tmp = {p for g in leak_globs for p in tmp_dir.glob(g)}
-            res_verify = run_cmd([str(LDD_BIN), "verify", "--cases", "300", "--mutate"], cwd=proj)
+            res_verify = run_cmd([str(LDD_BIN), "verify", "--cases", "300", "--mutate", "--markdown"], cwd=proj)
             self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
             self.assertIn("300/300 cases", res_verify.stdout)
             self.assertIn("Mutation check:", res_verify.stdout)
             self.assertIn("[KILLED]", res_verify.stdout)
+            self.assertIn("### LDD Verification Summary", res_verify.stdout)
+            self.assertIn("- **Lean Kernel Audit:** PASS", res_verify.stdout)
+            self.assertIn("- **Mutation Check:**", res_verify.stdout)
+            self.assertIn(
+                "| `AcmeBilling.DiscountPolicy.evaluateDiscount` → `src/discount_policy.ts#evaluateDiscount` | 300 |",
+                res_verify.stdout,
+            )
             self.assertEqual(ts_path.read_text(encoding="utf-8"), orig_ts)
             self.assertEqual(list((proj / "src").glob(".ldd_mutant_*")), [])
             after_tmp = {p for g in leak_globs for p in tmp_dir.glob(g)}
@@ -686,6 +693,7 @@ class TestLddPlugin(unittest.TestCase):
             res_bug = run_cmd([str(LDD_BIN), "verify", "--cases", "600"], cwd=proj)
             self.assertNotEqual(res_bug.returncode, 0, "Expected bug in deep newBusinessRotation branch to be caught")
             self.assertIn("MISMATCH", res_bug.stderr)
+            self.assertIn("seed:  add ", res_bug.stderr)
             m_replay = re.search(r"ldd verify --cases (\d+) --seed (\d+) --case (\d+)", res_bug.stderr)
             self.assertIsNotNone(m_replay, res_bug.stderr)
             res_replay = run_cmd(
