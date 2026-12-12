@@ -36,6 +36,10 @@ def fail(msg: str, code: int = 1) -> int:
 
 HOST_PREFIX = "LDD_JSON:"
 LEAN_BOOT_TIMEOUT_S = 300.0
+LEAN_LSP_HINT = (
+    "Tip (optional): add a Lean LSP MCP for faster proof iteration "
+    "(e.g. `claude mcp add lean-lsp -- uvx lean-lsp-mcp`)."
+)
 
 
 class ManagedProcess:
@@ -473,6 +477,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         print("Next steps:")
         print("  1. Eyeball Lean outputs:  ldd sample")
         print("  2. Run auto-fuzz verify:  ldd verify --mutate")
+        print(LEAN_LSP_HINT)
         return 0
 
     ldd_cfg["bindings"] = []
@@ -497,6 +502,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     print("Next steps:")
     print(f"  1. Write spec in {formal_rel}/{ns}/<Module>.lean, then run: ldd sample --fn {ns}.<Module>.<fn>")
     print("  2. Implement pure host code, add binding to ldd.json, and run: ldd verify --mutate")
+    print(LEAN_LSP_HINT)
     return 0
 
 

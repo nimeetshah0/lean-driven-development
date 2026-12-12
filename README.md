@@ -50,7 +50,7 @@ Agent guardrails (skill + `rules/AGENTS.md`):
 ## Requirements
 
 - **Python ≥ 3.9** (runs `bin/ldd` → `scripts/ldd.py`)
-- **Lean 4 + `lake`** (via `elan`, `asdf`, `mise`, or Homebrew). `ldd init` pins your local Lean version in `formal/lean-toolchain`. Tested with `leanprover/lean4:v4.36.0`. Optional companion: a Lean LSP server/plugin (such as `project-numina/lean-lsp-mcp` or `jcreinhold/lean-lsp-plugin`) gives agents sub-second goal-state feedback while writing proofs.
+- **Lean 4 + `lake`** (via `elan`, `asdf`, `mise`, or Homebrew). `ldd init` pins your local Lean version in `formal/lean-toolchain`. Tested with `leanprover/lean4:v4.36.0`.
 - **TypeScript hosts:** Node ≥ 22.18 (native type-stripping). Host files must use erasable TypeScript syntax (no `enum`/`namespace`) and explicit `.ts` relative imports; path aliases are not resolved.
 - **Elixir hosts:** Elixir + Mix (OTP 27 `:json`, or the `Jason` dependency on older OTP).
 - **Other hosts:** any command set as top-level `"hostCommand"` in `ldd.json`.
@@ -82,6 +82,14 @@ Then install `lean-driven-development` from the Codex plugin directory (`/plugin
 
 ### Antigravity
 Install into `~/.gemini/config/plugins/lean-driven-development/` (or run `agy plugin install https://github.com/nimeetshah0/lean-driven-development`).
+
+### Optional Companion: Lean LSP (Faster Proof Iteration)
+Not required, but adding [`lean-lsp-mcp`](https://github.com/oOo0oOo/lean-lsp-mcp) gives agents live sub-second goal-state feedback instead of full `lake build` retries while writing proofs:
+```bash
+# Claude Code
+claude mcp add lean-lsp -- uvx lean-lsp-mcp
+```
+Works with any MCP-compatible harness via `uvx lean-lsp-mcp` (requires [`uv`](https://docs.astral.sh/uv/)).
 
 ## Quickstart
 

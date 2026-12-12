@@ -66,11 +66,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.6.0", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.6.1", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.6.0", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.6.1", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -86,6 +86,7 @@ class TestLddPlugin(unittest.TestCase):
             proj.mkdir()
             res = run_cmd([str(LDD_BIN), "init"], cwd=proj)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("lean-lsp-mcp", res.stdout)
             self.assertTrue((proj / "ldd.json").exists())
             self.assertTrue((proj / "formal" / ".gitignore").exists())
             gitignore_txt = (proj / "formal" / ".gitignore").read_text(encoding="utf-8")
@@ -102,6 +103,7 @@ class TestLddPlugin(unittest.TestCase):
             res_again = run_cmd([str(LDD_BIN), "init"], cwd=proj)
             self.assertEqual(res_again.returncode, 0, res_again.stderr + res_again.stdout)
             self.assertIn("already initialized", res_again.stdout)
+            self.assertNotIn("lean-lsp-mcp", res_again.stdout)
 
             # 2. Existing formal/ repo is adopted non-destructively
             brown = Path(tmp) / "brownfield"
@@ -118,6 +120,7 @@ class TestLddPlugin(unittest.TestCase):
             ex_proj.mkdir()
             res_ex = run_cmd([str(LDD_BIN), "init", "--example", "elixir"], cwd=ex_proj)
             self.assertEqual(res_ex.returncode, 0, res_ex.stderr + res_ex.stdout)
+            self.assertIn("lean-lsp-mcp", res_ex.stdout)
             self.assertTrue((ex_proj / "lib" / "my_elixir_app" / "discount_policy.ex").exists())
             ex_cfg = json.loads((ex_proj / "ldd.json").read_text(encoding="utf-8"))
             self.assertEqual(
