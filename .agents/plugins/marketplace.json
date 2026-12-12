@@ -1,10 +1,21 @@
 {
   "name": "lean-driven-development",
+  "interface": {
+    "displayName": "Lean-Driven Development"
+  },
   "plugins": [
     {
       "name": "lean-driven-development",
-      "source": "./",
-      "description": "Spec-first Lean 4 verification, kernel auditing, and cross-language conformance for TypeScript and Elixir business logic."
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Development",
+      "description": "Spec-first Lean 4 verification, kernel auditing, and type-driven differential auto-fuzzing for TypeScript, Elixir, and any host language."
     }
   ]
 }

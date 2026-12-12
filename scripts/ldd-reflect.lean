@@ -69,10 +69,12 @@ private partial def reflectExprType (e : Expr) : MetaM ReflectedType := do
 
   let env ← getEnv
   if args.isEmpty then
-    if let some sinfo := Lean.getStructureInfo? env fn then
+    if Lean.isStructure env fn then
       let mut fields : Array (String × ReflectedType) := #[]
-      for fieldName in sinfo.fieldNames do
-        let projName := fn ++ fieldName
+      -- Flatten `extends` parents so the JSON shape is `{a, b}` rather than `{toBase: {a}, b}`.
+      for fieldName in Lean.getStructureFieldsFlattened env fn (includeSubobjectFields := false) do
+        let owner := (Lean.findField? env fn fieldName).getD fn
+        let projName := (Lean.getProjFnForField? env owner fieldName).getD (owner ++ fieldName)
         let some projInfo := env.find? projName
           | throwError s!"Missing projection '{projName}' for structure '{fn}'"
         let fieldTy ← Meta.forallTelescope projInfo.type fun _ body => reflectExprType body
@@ -138,7 +140,7 @@ private def collectLiteralsClosure (env : Environment) (rootFn : Name) : Array I
   while !queue.isEmpty do
     let (n, depth) := queue.head!
     queue := queue.tail!
-    if visited.contains n || depth > 2 then
+    if visited.contains n || depth > 6 then
       continue
     visited := visited.insert n
     let isUser := match env.getModuleIdxFor? n with

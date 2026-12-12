@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import itertools
 import json
 import os
+import queue
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -27,6 +32,181 @@ HOST_ELIXIR_SCRIPT = SCRIPT_DIR / "host_elixir.exs"
 def fail(msg: str, code: int = 1) -> int:
     print(f"ldd: error: {msg}", file=sys.stderr)
     return code
+
+
+HOST_PREFIX = "LDD_JSON:"
+LEAN_BOOT_TIMEOUT_S = 300.0
+
+
+class ManagedProcess:
+    """Line-oriented subprocess with background stdout/stderr draining and read timeouts.
+
+    stdout lines are pushed onto a queue by a daemon thread so reads can time out instead of
+    blocking forever; stderr is continuously drained into a bounded ring buffer so a chatty child
+    (Lean panics, console.error, compiler warnings) can never deadlock on a full stderr pipe.
+    """
+
+    _EOF = object()
+
+    def __init__(
+        self,
+        cmd: Any,
+        cwd: Path,
+        env: Optional[Dict[str, str]] = None,
+        shell: bool = False,
+        stderr_lines: int = 400,
+    ) -> None:
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            shell=shell,
+            start_new_session=(os.name == "posix"),
+        )
+        self._stdout_q: "queue.Queue[Any]" = queue.Queue()
+        self._stderr_buf: "collections.deque[str]" = collections.deque(maxlen=stderr_lines)
+        self._eof = False
+        self._t_out = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._t_err = threading.Thread(target=self._pump_stderr, daemon=True)
+        self._t_out.start()
+        self._t_err.start()
+
+    def _pump_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        try:
+            for line in self.proc.stdout:
+                self._stdout_q.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._stdout_q.put(self._EOF)
+
+    def _pump_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        try:
+            for line in self.proc.stderr:
+                self._stderr_buf.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def send(self, line: str) -> Optional[str]:
+        """Write one line; returns an error string if the child's stdin is gone."""
+        if self.proc.stdin is None:
+            return "stdin closed"
+        try:
+            self.proc.stdin.write(line if line.endswith("\n") else line + "\n")
+            self.proc.stdin.flush()
+            return None
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            return f"host runner closed pipe ({exc.__class__.__name__})"
+
+    def read_line(self, timeout: float) -> Tuple[Optional[str], str]:
+        """Returns (line, status) where status is 'ok', 'eof', or 'timeout'."""
+        if self._eof:
+            return None, "eof"
+        try:
+            item = self._stdout_q.get(timeout=max(0.001, timeout))
+        except queue.Empty:
+            return None, "timeout"
+        if item is self._EOF:
+            self._eof = True
+            return None, "eof"
+        return item, "ok"
+
+    def stderr_tail(self, wait: float = 0.5) -> str:
+        self._t_err.join(timeout=wait)
+        return "".join(self._stderr_buf)
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                if os.name == "posix":
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                else:
+                    self.proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def close(self, timeout: float = 5.0) -> None:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        # Always reap the whole process group (hostCommand runs via `sh -c`, whose children
+        # would otherwise be orphaned holding our pipes).
+        self.kill()
+
+
+def read_json_response(
+    mp: ManagedProcess, timeout: float, context: str, prefix: Optional[str] = HOST_PREFIX
+) -> Tuple[Optional[Dict[str, Any]], str, str]:
+    """Read the next protocol response. Returns (resp, status, error).
+
+    status is 'ok', 'eof', 'timeout', or 'bad_json'. With a prefix, non-protocol lines (user
+    logging) are skipped and the LAST occurrence of the prefix on a line is used, so partial
+    writes without a trailing newline cannot swallow a response.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "timeout", f"timed out after {timeout:g}s waiting for response ({context})"
+        line, status = mp.read_line(remaining)
+        if status == "timeout":
+            return None, "timeout", f"timed out after {timeout:g}s waiting for response ({context})"
+        if status == "eof":
+            mp.kill()
+            return None, "eof", f"runner exited unexpectedly ({context}): {mp.stderr_tail().strip()}"
+        assert line is not None
+        if prefix is None:
+            payload = line.strip()
+            if not payload:
+                continue
+        else:
+            idx = line.rfind(prefix)
+            if idx == -1:
+                continue
+            payload = line[idx + len(prefix):].strip()
+        try:
+            resp = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            return None, "bad_json", f"invalid JSON from runner ({context}): {exc}: {payload[:500]}"
+        if not isinstance(resp, dict):
+            return None, "bad_json", f"non-object JSON from runner ({context}): {payload[:500]}"
+        return resp, "ok", ""
+
+
+def json_strict_equal(a: Any, b: Any) -> bool:
+    """Type-strict JSON equality: True != 1, 2.0 != 2, recursively through lists and objects."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(json_strict_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(json_strict_equal(a[k], b[k]) for k in a)
+    return a == b
 
 
 def resolve_lake_binary(probe_cwd: Optional[Path] = None) -> Optional[str]:
@@ -208,12 +388,16 @@ def discover_lean_modules(formal_dir: Path) -> List[str]:
 
 
 def resolve_audit_modules(cwd: Path, cfg: Dict[str, Any], extra_fns: Optional[List[str]] = None) -> List[str]:
-    if cfg.get("auditModules"):
-        return list(cfg["auditModules"])
     mods: List[str] = []
-    for mod in discover_lean_modules(cwd / cfg.get("formalDir", "formal")):
-        if mod not in mods:
-            mods.append(mod)
+    if cfg.get("auditModules"):
+        # Explicit auditModules are a floor, never a replacement: binding modules are always audited.
+        for mod in cfg["auditModules"]:
+            if mod not in mods:
+                mods.append(str(mod))
+    else:
+        for mod in discover_lean_modules(cwd / cfg.get("formalDir", "formal")):
+            if mod not in mods:
+                mods.append(mod)
     fn_names = [b.get("lean", "") for b in (cfg.get("bindings") or [])] + list(extra_fns or [])
     for lean_fn in fn_names:
         if "." in lean_fn:
@@ -366,6 +550,8 @@ def check_or_update_lock(
     current_map = {t["name"]: t["type"] for t in report.get("theorems", [])}
 
     if update_lock:
+        if not report.get("ok"):
+            return False, ["Refusing to update theorem lockfile: kernel audit failed (fix violations first)."]
         lock_doc = {
             "schemaVersion": 1,
             "modules": report.get("modules", []),
@@ -416,8 +602,10 @@ def run_audit_and_lock(
             f"Kernel audit: {'PASS' if report.get('ok') else 'FAIL'} "
             f"({report.get('theoremCount', 0)} theorems across {', '.join(report.get('modules', []))})"
         )
-        for w in report.get("warnings", []):
-            print(f"  [WARN:{w['kind']}] {w['decl']}: {w['detail']}")
+    # Warnings always surface; in quiet mode (e.g. `ldd sample --json`) they go to stderr so
+    # stdout stays machine-readable JSON.
+    for w in report.get("warnings", []):
+        print(f"  [WARN:{w['kind']}] {w['decl']}: {w['detail']}", file=sys.stderr if quiet else sys.stdout)
     for v in report.get("violations", []):
         print(f"  [VIOLATION:{v['kind']}] {v['decl']}: {v['detail']}", file=sys.stderr)
 
@@ -425,6 +613,9 @@ def run_audit_and_lock(
     if update_lock and report.get("ok"):
         if not quiet:
             print(f"Updated theorem lockfile: {lock_rel}")
+    elif update_lock:
+        for d in lock_diffs:
+            print(f"  {d}", file=sys.stderr)
     elif not lock_ok:
         print("Theorem lockfile check: FAIL (use `ldd verify --update-lock` if change is intentional)", file=sys.stderr)
         for d in lock_diffs:
@@ -440,6 +631,7 @@ def reflect_bindings(
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     formal_dir = cwd / cfg.get("formalDir", "formal")
     fns = list(fns_override) if fns_override is not None else [b["lean"] for b in (cfg.get("bindings") or []) if b.get("lean")]
+    fns = list(dict.fromkeys(fns))
     modules = resolve_audit_modules(cwd, cfg, extra_fns=fns)
     if not modules or not fns:
         return None, "No Lean functions to reflect. Pass --fn <Module.fn> or add bindings in ldd.json."
@@ -504,7 +696,7 @@ def lean_decode_expr(schema: Dict[str, Any], var_name: str) -> str:
         return f"Lean.fromJson? (α := String) {var_name}"
     if kind == "option":
         inner = lean_decode_expr(schema["inner"], "v")
-        return f"(match {var_name} with | .null => .ok none | v => ({inner}).map some)"
+        return f"(match {var_name} with | .null => Except.ok none | v => ({inner}).map some)"
     if kind == "list":
         inner = lean_decode_expr(schema["inner"], "v")
         map_expr = f"(do let arr ← {var_name}.getArr?; let xs ← arr.toList.mapM (fun v => {inner})"
@@ -596,8 +788,12 @@ def generate_lean_runner(reflection: Dict[str, Any], out_path: Path) -> None:
 
     lines.append("private def dispatchFn (fnName : String) (args : Array Json) : Except String Json := do")
     lines.append("  match fnName with")
+    emitted_fns: Set[str] = set()
     for fn in reflection.get("functions", []):
         fname = fn["name"]
+        if fname in emitted_fns:
+            continue
+        emitted_fns.add(fname)
         params = fn.get("params", [])
         lines.append(f'  | "{fname}" =>')
         lines.append(f"    if args.size != {len(params)} then")
@@ -1168,15 +1364,7 @@ def cmd_sample(args: argparse.Namespace) -> int:
     runner_path = Path(tmp_runner)
     generate_lean_runner(reflection, runner_path)
 
-    proc = subprocess.Popen(
-        [lake_bin, "env", "lean", "--run", str(runner_path)],
-        cwd=str(formal_dir),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
+    proc = ManagedProcess([lake_bin, "env", "lean", "--run", str(runner_path)], cwd=formal_dir)
 
     try:
         custom_inputs: List[Any] = []
@@ -1184,7 +1372,6 @@ def cmd_sample(args: argparse.Namespace) -> int:
             try:
                 custom_inputs.append(json.loads(raw_inp))
             except json.JSONDecodeError as exc:
-                proc.kill()
                 return fail(f"Invalid JSON passed to --input: {exc}")
 
         req_id = 0
@@ -1201,7 +1388,6 @@ def cmd_sample(args: argparse.Namespace) -> int:
                     elif isinstance(item, list) and len(item) == param_count:
                         cases.append(item)
                     else:
-                        proc.kill()
                         return fail(
                             f"--input for {fn_schema['name']} (arity {param_count}) must be a JSON array of {param_count} args."
                         )
@@ -1211,16 +1397,15 @@ def cmd_sample(args: argparse.Namespace) -> int:
             for case_args in cases:
                 req_id += 1
                 req = {"id": req_id, "fn": fn_schema["name"], "args": case_args}
-                proc.stdin.write(json.dumps(req) + "\n")
-                proc.stdin.flush()
-                line = proc.stdout.readline()
-                if not line:
-                    err_out = proc.stderr.read() if proc.stderr else ""
-                    proc.kill()
-                    return fail(f"Lean runner exited unexpectedly: {err_out}")
-                resp = json.loads(line)
+                send_err = proc.send(json.dumps(req))
+                if send_err:
+                    return fail(f"Lean runner exited unexpectedly: {send_err}: {proc.stderr_tail().strip()}")
+                resp, _status, read_err = read_json_response(
+                    proc, lean_timeout(args, first=(req_id == 1)), f"Lean {fn_schema['name']} #{req_id}", prefix=None
+                )
+                if resp is None:
+                    return fail(f"Lean {read_err}")
                 if not resp.get("ok"):
-                    proc.kill()
                     return fail(f"Lean runner error: {resp.get('error')}")
                 inp_val = case_args[0] if len(case_args) == 1 else case_args
                 records.append(
@@ -1232,9 +1417,8 @@ def cmd_sample(args: argparse.Namespace) -> int:
                     }
                 )
 
-        proc.stdin.close()
-        proc.wait()
     finally:
+        proc.close()
         if runner_path.exists():
             runner_path.unlink()
 
@@ -1256,10 +1440,15 @@ def cmd_sample(args: argparse.Namespace) -> int:
     return 0
 
 
-def start_host_runner(cwd: Path, cfg: Dict[str, Any], reflection: Dict[str, Any]) -> Tuple[Optional[subprocess.Popen[str]], Optional[Path], str]:
-    lang, lang_err = infer_lang(cfg)
-    if lang_err or not lang:
-        return None, None, lang_err or "Cannot determine host language."
+def lean_timeout(args: argparse.Namespace, first: bool = False) -> float:
+    """Lean runner deadline: generous on the first request (elaboration + imports), then bounded."""
+    per_eval = float(getattr(args, "timeout", 5.0) or 5.0)
+    if first:
+        return max(LEAN_BOOT_TIMEOUT_S, per_eval)
+    return max(30.0, per_eval * 6)
+
+
+def write_bindings_file(cfg: Dict[str, Any], reflection: Dict[str, Any]) -> Path:
     bindings_cfg = cfg.get("bindings") or []
 
     fn_map = {fn["name"]: fn for fn in reflection.get("functions", [])}
@@ -1278,57 +1467,41 @@ def start_host_runner(cwd: Path, cfg: Dict[str, Any], reflection: Dict[str, Any]
     os.close(fd)
     tmp_path = Path(tmp_name)
     tmp_path.write_text(json.dumps({"bindings": enriched_bindings}), encoding="utf-8")
+    return tmp_path
 
+
+def spawn_host(cwd: Path, cfg: Dict[str, Any], lang: str, bindings_path: Path) -> Tuple[Optional[ManagedProcess], str]:
     host_cmd = cfg.get("hostCommand")
-    if host_cmd:
-        proc = subprocess.Popen(
-            host_cmd,
-            cwd=str(cwd),
-            env={**os.environ, "LDD_BINDINGS_FILE": str(tmp_path)},
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            shell=True,
-        )
-        return proc, tmp_path, ""
+    try:
+        if host_cmd:
+            mp = ManagedProcess(
+                host_cmd,
+                cwd=cwd,
+                env={**os.environ, "LDD_BINDINGS_FILE": str(bindings_path)},
+                shell=True,
+            )
+            return mp, ""
 
-    if lang == "typescript":
-        node_bin = shutil.which("node") or str(Path.home() / ".asdf" / "shims" / "node")
-        cmd = [node_bin, str(HOST_TS_SCRIPT), str(tmp_path)]
-    elif lang == "elixir":
-        mix_bin = shutil.which("mix")
-        if not mix_bin:
-            return None, tmp_path, "`mix` binary not found in PATH."
-        cmd = [mix_bin, "run", "--no-start", str(HOST_ELIXIR_SCRIPT), "--", str(tmp_path)]
-    else:
-        return None, tmp_path, f"Unsupported lang '{lang}' in ldd.json (use 'typescript', 'elixir', or set 'hostCommand')."
+        if lang == "typescript":
+            node_bin = shutil.which("node")
+            if not node_bin:
+                asdf_node = Path.home() / ".asdf" / "shims" / "node"
+                if asdf_node.exists() and os.access(asdf_node, os.X_OK):
+                    node_bin = str(asdf_node)
+            if not node_bin:
+                return None, "`node` binary not found in PATH (Node >= 22.18 is required for the TypeScript host)."
+            cmd = [node_bin, str(HOST_TS_SCRIPT), str(bindings_path)]
+        elif lang == "elixir":
+            mix_bin = shutil.which("mix")
+            if not mix_bin:
+                return None, "`mix` binary not found in PATH."
+            cmd = [mix_bin, "run", "--no-start", str(HOST_ELIXIR_SCRIPT), "--", str(bindings_path)]
+        else:
+            return None, f"Unsupported lang '{lang}' in ldd.json (use 'typescript', 'elixir', or set 'hostCommand')."
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    return proc, tmp_path, ""
-
-
-def read_host_json_line(host_proc: subprocess.Popen[str], context: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    assert host_proc.stdout is not None
-    while True:
-        raw_host_line = host_proc.stdout.readline()
-        if not raw_host_line:
-            err_s = host_proc.stderr.read() if host_proc.stderr else ""
-            return None, f"Host runner exited unexpectedly ({context}): {err_s}"
-        stripped_host = raw_host_line.strip()
-        if stripped_host.startswith("LDD_JSON:"):
-            payload = stripped_host[len("LDD_JSON:"):]
-            try:
-                return json.loads(payload), ""
-            except json.JSONDecodeError as exc:
-                return None, f"Invalid JSON from host runner ({context}): {exc}: {payload}"
+        return ManagedProcess(cmd, cwd=cwd), ""
+    except OSError as exc:
+        return None, f"Failed to start host runner: {exc}"
 
 
 def locate_host_source(cwd: Path, binding: Dict[str, Any], lang: str) -> Optional[Path]:
@@ -1337,16 +1510,18 @@ def locate_host_source(cwd: Path, binding: Dict[str, Any], lang: str) -> Optiona
         return p if p.exists() else None
     host = str(binding.get("host", ""))
     if lang == "typescript" and "#" in host:
-        rel = host.split("#", 1)[0]
+        rel = host.rsplit("#", 1)[0]
         p = (cwd / rel).resolve()
         return p if p.exists() else None
     if lang == "elixir":
         m = re.match(r"^(.+?)\.[a-zA-Z0-9_!?]+/\d+$", host)
         if m:
             mod_name = m.group(1)
-            mod_pat = re.compile(r"^\s*defmodule\s+" + re.escape(mod_name) + r"\b", re.MULTILINE)
-            lib_dir = cwd / "lib"
-            if lib_dir.exists():
+            mod_pat = re.compile(r"^\s*defmodule\s+" + re.escape(mod_name) + r"(?![\w.])", re.MULTILINE)
+            lib_dirs = [cwd / "lib"] + sorted(p for p in (cwd / "apps").glob("*/lib") if p.is_dir())
+            for lib_dir in lib_dirs:
+                if not lib_dir.exists():
+                    continue
                 for ex_file in sorted(lib_dir.rglob("*.ex")):
                     try:
                         if mod_pat.search(ex_file.read_text(encoding="utf-8")):
@@ -1357,7 +1532,7 @@ def locate_host_source(cwd: Path, binding: Dict[str, Any], lang: str) -> Optiona
 
 
 def extract_executable_spans(source: str, suffix: str) -> List[Tuple[int, int, int, str]]:
-    """Return (line_no, line_start_idx, span_start, span_end) for non-comment, non-string code."""
+    """Return (line_no, span_start, span_end, span_text) for non-comment, non-string code."""
     spans: List[Tuple[int, int, int, str]] = []
     n = len(source)
     i = 0
@@ -1570,12 +1745,106 @@ def generate_mutants(source: str, suffix: str, fn_names: Set[str], max_mutants: 
     return selected
 
 
+class TerminationGuard:
+    """Convert SIGINT/SIGTERM/SIGHUP into exceptions exactly once so `finally` blocks always run.
+
+    Python's default SIGTERM/SIGHUP disposition kills the interpreter without running `finally`,
+    which would leave an in-place hostCommand mutant (or `.ldd_mutant_*` temp files) behind when CI
+    cancels a job or a terminal closes. Repeated signals are ignored while cleanup is in progress.
+    """
+
+    def __init__(self) -> None:
+        self._prev: Dict[int, Any] = {}
+        self._fired = False
+
+    def _handler(self, signum: int, _frame: Any) -> None:
+        if self._fired:
+            return
+        self._fired = True
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    def __enter__(self) -> "TerminationGuard":
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
+            try:
+                self._prev[sig] = signal.signal(sig, self._handler)
+            except (ValueError, OSError):
+                continue
+        return self
+
+    def __exit__(self, *_exc: Any) -> bool:
+        for sig, prev in self._prev.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError, TypeError):
+                pass
+        return False
+
+
+def eval_mutant_cases(
+    mp: ManagedProcess,
+    file_bindings: List[Dict[str, Any]],
+    baseline_cases: Dict[str, List[Tuple[List[Any], Any]]],
+    timeout: float,
+    first_timeout: float,
+) -> Tuple[str, str]:
+    """Run baseline cases against a (mutated) host. Returns (outcome, detail).
+
+    outcome: 'survived', 'killed', 'timeout' (counted as killed), or 'error' (runner problem).
+    """
+    first = True
+    for b in file_bindings:
+        lean_fn = b["lean"]
+        for case_idx, (case_args, expected_val) in enumerate(baseline_cases.get(lean_fn, []), start=1):
+            send_err = mp.send(json.dumps({"id": case_idx, "fn": lean_fn, "args": case_args}))
+            if send_err:
+                return "error", f"{send_err} on {lean_fn} case #{case_idx}: {mp.stderr_tail().strip()}"
+            wait_s = first_timeout if first else timeout
+            first = False
+            resp, status, err = read_json_response(mp, wait_s, f"mutant {lean_fn}#{case_idx}")
+            if status == "timeout":
+                return "timeout", f"timeout ({wait_s:g}s) on {lean_fn} case #{case_idx}"
+            if resp is None:
+                return "error", err.strip()
+            if resp.get("id") != case_idx:
+                return "error", f"response id mismatch on {lean_fn} case #{case_idx}: {resp}"
+            if not resp.get("ok"):
+                err_msg = str(resp.get("error", ""))
+                if err_msg.startswith("Unbound function:") or err_msg.startswith("Arity mismatch"):
+                    return "error", err_msg
+                return "killed", f"runtime error on {lean_fn} case #{case_idx}: {err_msg}"
+            if "result" not in resp:
+                return "error", f"host response missing 'result' on {lean_fn} case #{case_idx}"
+            if not json_strict_equal(resp["result"], expected_val):
+                return "killed", f"mismatch on {lean_fn} case #{case_idx}"
+    return "survived", ""
+
+
 def run_mutation_check(
     cwd: Path,
     cfg: Dict[str, Any],
     lang: str,
-    reflection: Dict[str, Any],
-    host_proc: Optional[subprocess.Popen[str]],
+    host_holder: Dict[str, Optional[ManagedProcess]],
+    bindings_path: Path,
+    baseline_cases: Dict[str, List[Tuple[List[Any], Any]]],
+    args: argparse.Namespace,
+) -> int:
+    with TerminationGuard():
+        return _run_mutation_check(cwd, cfg, lang, host_holder, bindings_path, baseline_cases, args)
+
+
+def _run_mutation_check(
+    cwd: Path,
+    cfg: Dict[str, Any],
+    lang: str,
+    host_holder: Dict[str, Optional[ManagedProcess]],
+    bindings_path: Path,
     baseline_cases: Dict[str, List[Tuple[List[Any], Any]]],
     args: argparse.Namespace,
 ) -> int:
@@ -1593,12 +1862,32 @@ def run_mutation_check(
 
     if not file_to_bindings:
         print("Mutation check: 0/0 tested (no host source files located).")
-        return 0
+        return fail(
+            "Mutation check could not locate any host source file; set \"source\" on bindings "
+            "(required for hostCommand) so --mutate actually tests something."
+        )
+
+    eval_timeout = float(args.timeout)
+    load_timeout = max(float(args.load_timeout), eval_timeout)
+    boot_timeout = max(float(args.boot_timeout), eval_timeout)
+    persistent = lang in {"typescript", "elixir"}
+    host_fresh = False
+
+    def restart_host() -> Optional[str]:
+        nonlocal host_fresh
+        old = host_holder.get("host")
+        if old is not None:
+            old.kill()
+        new_host, spawn_err = spawn_host(cwd, cfg, lang, bindings_path)
+        host_holder["host"] = new_host
+        host_fresh = True
+        return spawn_err if new_host is None else None
 
     tested = 0
     killed = 0
     survived = 0
     compile_errors = 0
+    total_mutants = 0
 
     for src_path, file_bindings in file_to_bindings.items():
         orig_source = src_path.read_text(encoding="utf-8")
@@ -1606,7 +1895,7 @@ def run_mutation_check(
         for b in file_bindings:
             h = str(b.get("host", ""))
             if "#" in h:
-                fn_names.add(h.split("#", 1)[1])
+                fn_names.add(h.rsplit("#", 1)[1])
             elif "/" in h:
                 fn_names.add(h.rsplit("/", 1)[0].rsplit(".", 1)[-1])
             else:
@@ -1615,13 +1904,23 @@ def run_mutation_check(
         mutants = generate_mutants(orig_source, src_path.suffix, fn_names, args.max_mutants)
         if not mutants:
             continue
+        total_mutants += len(mutants)
 
         rel_src = str(src_path.relative_to(cwd)) if src_path.is_relative_to(cwd) else str(src_path)
+        host_dirty = False
         for m_idx, mutant in enumerate(mutants, start=1):
             tmp_mutant_path: Optional[Path] = None
+            outcome = "error"
+            detail = ""
             try:
-                if lang in {"typescript", "elixir"}:
-                    assert host_proc is not None and host_proc.stdin is not None
+                if persistent:
+                    host = host_holder.get("host")
+                    if host is None or not host.alive():
+                        spawn_err = restart_host()
+                        if spawn_err:
+                            return fail(f"Could not restart host runner during --mutate: {spawn_err}")
+                        host = host_holder["host"]
+                    assert host is not None
                     if lang == "typescript":
                         tmp_mutant_path = src_path.parent / f".ldd_mutant_{os.getpid()}_{m_idx}{src_path.suffix}"
                         tmp_mutant_path.write_text(mutant["source"], encoding="utf-8")
@@ -1633,115 +1932,53 @@ def run_mutation_check(
                         tmp_mutant_path.write_text(mutant["source"], encoding="utf-8")
                         load_req = {"cmd": "load_mutant", "mutantPath": str(tmp_mutant_path)}
 
-                    host_proc.stdin.write(json.dumps(load_req) + "\n")
-                    host_proc.stdin.flush()
-                    load_resp, load_err = read_host_json_line(host_proc, f"load_mutant {rel_src}:{mutant['line']}")
-                    if load_resp is None or not load_resp.get("ok"):
-                        compile_errors += 1
-                        continue
-
-                    outcome = "survived"
-                    kill_detail = ""
-                    error_detail = ""
-                    for b in file_bindings:
-                        lean_fn = b["lean"]
-                        for case_idx, (case_args, expected_val) in enumerate(baseline_cases.get(lean_fn, []), start=1):
-                            eval_req = {"id": case_idx, "fn": lean_fn, "args": case_args}
-                            try:
-                                host_proc.stdin.write(json.dumps(eval_req) + "\n")
-                                host_proc.stdin.flush()
-                            except BrokenPipeError:
-                                outcome = "error"
-                                error_detail = f"host runner closed pipe on {lean_fn} case #{case_idx}"
-                                break
-                            eval_resp, eval_err = read_host_json_line(host_proc, f"mutant {lean_fn}#{case_idx}")
-                            if eval_resp is None:
-                                outcome = "error"
-                                error_detail = eval_err.strip()
-                                break
-                            if not eval_resp.get("ok"):
-                                err_msg = str(eval_resp.get("error", ""))
-                                if err_msg.startswith("Unbound function:") or err_msg.startswith("Arity mismatch"):
-                                    outcome = "error"
-                                    error_detail = err_msg
-                                    break
-                                outcome = "killed"
-                                kill_detail = f"runtime error on {lean_fn} case #{case_idx}: {err_msg}"
-                                break
-                            if eval_resp["result"] != expected_val:
-                                outcome = "killed"
-                                kill_detail = f"mismatch on {lean_fn} case #{case_idx}"
-                                break
-                        if outcome != "survived":
-                            break
+                    host_dirty = True
+                    send_err = host.send(json.dumps(load_req))
+                    if send_err:
+                        outcome, detail = "error", f"load_mutant: {send_err}: {host.stderr_tail().strip()}"
+                        restart_host()
+                    else:
+                        wait_s = boot_timeout if host_fresh else load_timeout
+                        host_fresh = False
+                        load_resp, load_status, load_err = read_json_response(
+                            host, wait_s, f"load_mutant {rel_src}:{mutant['line']}"
+                        )
+                        if load_resp is None:
+                            outcome, detail = "error", f"load_mutant: {load_err.strip()}"
+                            restart_host()
+                        elif not load_resp.get("ok"):
+                            outcome, detail = "error", f"mutant failed to load: {load_resp.get('error', '')}".strip()
+                        else:
+                            outcome, detail = eval_mutant_cases(
+                                host, file_bindings, baseline_cases, eval_timeout, eval_timeout
+                            )
+                            if outcome in {"timeout", "error"}:
+                                # A fresh worker has the original code loaded, so no restore is needed.
+                                if restart_host() is None:
+                                    host_dirty = False
                 else:
-                    # custom hostCommand with explicit "source"
+                    # custom hostCommand with explicit "source": mutate in place, restore in finally.
                     src_path.write_text(mutant["source"], encoding="utf-8")
-                    custom_proc, custom_tmp, custom_err = start_host_runner(cwd, cfg, reflection)
-                    if custom_proc is None:
-                        if custom_tmp and custom_tmp.exists():
-                            custom_tmp.unlink()
-                        compile_errors += 1
-                        print(f"  [ERROR]    {rel_src}:{mutant['line']} ({mutant['desc']}): {custom_err}")
-                        continue
-                    try:
-                        assert custom_proc.stdin is not None
-                        outcome = "survived"
-                        kill_detail = ""
-                        error_detail = ""
-                        for b in file_bindings:
-                            lean_fn = b["lean"]
-                            for case_idx, (case_args, expected_val) in enumerate(baseline_cases.get(lean_fn, []), start=1):
-                                eval_req = {"id": case_idx, "fn": lean_fn, "args": case_args}
-                                try:
-                                    custom_proc.stdin.write(json.dumps(eval_req) + "\n")
-                                    custom_proc.stdin.flush()
-                                except BrokenPipeError:
-                                    outcome = "error"
-                                    error_detail = f"host runner closed pipe on {lean_fn} case #{case_idx}"
-                                    break
-                                eval_resp, eval_err = read_host_json_line(custom_proc, f"mutant {lean_fn}#{case_idx}")
-                                if eval_resp is None:
-                                    outcome = "error"
-                                    error_detail = eval_err.strip()
-                                    break
-                                if not eval_resp.get("ok"):
-                                    err_msg = str(eval_resp.get("error", ""))
-                                    if err_msg.startswith("Unbound function:") or err_msg.startswith("Arity mismatch"):
-                                        outcome = "error"
-                                        error_detail = err_msg
-                                        break
-                                    outcome = "killed"
-                                    kill_detail = f"runtime error on {lean_fn} case #{case_idx}: {err_msg}"
-                                    break
-                                if eval_resp["result"] != expected_val:
-                                    outcome = "killed"
-                                    kill_detail = f"mismatch on {lean_fn} case #{case_idx}"
-                                    break
-                            if outcome != "survived":
-                                break
-                    finally:
+                    custom_host, custom_err = spawn_host(cwd, cfg, lang, bindings_path)
+                    if custom_host is None:
+                        outcome, detail = "error", custom_err
+                    else:
                         try:
-                            if custom_proc.stdin:
-                                custom_proc.stdin.close()
-                        except OSError:
-                            pass
-                        try:
-                            custom_proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            custom_proc.kill()
-                        if custom_tmp and custom_tmp.exists():
-                            custom_tmp.unlink()
-                        src_path.write_text(orig_source, encoding="utf-8")
+                            outcome, detail = eval_mutant_cases(
+                                custom_host, file_bindings, baseline_cases, eval_timeout, boot_timeout
+                            )
+                        finally:
+                            custom_host.close(timeout=5)
+                            src_path.write_text(orig_source, encoding="utf-8")
 
                 if outcome == "error":
                     compile_errors += 1
-                    print(f"  [ERROR]    {rel_src}:{mutant['line']} ({mutant['desc']}): {error_detail}")
+                    print(f"  [ERROR]    {rel_src}:{mutant['line']} ({mutant['desc']}): {detail}")
                 else:
                     tested += 1
-                    if outcome == "killed":
+                    if outcome in {"killed", "timeout"}:
                         killed += 1
-                        print(f"  [KILLED]   {rel_src}:{mutant['line']} ({mutant['desc']}) via {kill_detail}")
+                        print(f"  [KILLED]   {rel_src}:{mutant['line']} ({mutant['desc']}) via {detail}")
                     else:
                         survived += 1
                         print(f"  [SURVIVED] {rel_src}:{mutant['line']} ({mutant['desc']}): {mutant['snippet']}")
@@ -1751,21 +1988,30 @@ def run_mutation_check(
                 if lang == "custom" and src_path.read_text(encoding="utf-8") != orig_source:
                     src_path.write_text(orig_source, encoding="utf-8")
 
-        if lang in {"typescript", "elixir"} and host_proc is not None and host_proc.stdin is not None:
-            restore_req = (
-                {"cmd": "load_mutant", "origPath": str(src_path), "mutantPath": str(src_path)}
-                if lang == "typescript"
-                else {"cmd": "load_mutant", "mutantPath": str(src_path)}
-            )
-            host_proc.stdin.write(json.dumps(restore_req) + "\n")
-            host_proc.stdin.flush()
-            read_host_json_line(host_proc, f"restore {rel_src}")
+        if persistent and host_dirty:
+            host = host_holder.get("host")
+            restored = False
+            if host is not None and host.alive():
+                restore_req = (
+                    {"cmd": "load_mutant", "origPath": str(src_path), "mutantPath": str(src_path)}
+                    if lang == "typescript"
+                    else {"cmd": "load_mutant", "mutantPath": str(src_path)}
+                )
+                if not host.send(json.dumps(restore_req)):
+                    restore_resp, _st, _err = read_json_response(host, load_timeout, f"restore {rel_src}")
+                    restored = bool(restore_resp and restore_resp.get("ok"))
+            if not restored:
+                spawn_err = restart_host()
+                if spawn_err:
+                    return fail(f"Could not restore host runner after mutating {rel_src}: {spawn_err}")
 
     print(
         f"Mutation check: {killed}/{tested} killed"
         + (f" ({survived} survived" if survived else " (0 survived")
         + (f", {compile_errors} compile/runner errors)" if compile_errors else ")")
     )
+    if total_mutants == 0:
+        print("[WARN] No mutation operators matched in the located host source files; nothing was mutated.")
     if tested == 0 and compile_errors > 0:
         return fail("Mutation check failed: all mutants failed to run (compile/runner errors).")
     if tested > 0 and killed == 0:
@@ -1790,27 +2036,24 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
     runner_path = Path(tmp_runner)
     generate_lean_runner(reflection, runner_path)
 
-    lean_proc = subprocess.Popen(
-        [lake_bin, "env", "lean", "--run", str(runner_path)],
-        cwd=str(formal_dir),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    host_proc, tmp_bindings_path, host_err = start_host_runner(cwd, cfg, reflection)
+    lean_proc = ManagedProcess([lake_bin, "env", "lean", "--run", str(runner_path)], cwd=formal_dir)
+    tmp_bindings_path = write_bindings_file(cfg, reflection)
+    host_proc, host_err = spawn_host(cwd, cfg, lang, tmp_bindings_path)
     if host_proc is None:
         lean_proc.kill()
-        if tmp_bindings_path and tmp_bindings_path.exists():
+        if tmp_bindings_path.exists():
             tmp_bindings_path.unlink()
         if runner_path.exists():
             runner_path.unlink()
         return fail(host_err)
+    host_holder: Dict[str, Optional[ManagedProcess]] = {"host": host_proc}
+
+    eval_timeout = float(args.timeout)
+    boot_timeout = max(float(args.boot_timeout), eval_timeout)
+    lean_first = True
+    host_first = True
 
     try:
-        assert lean_proc.stdin is not None and lean_proc.stdout is not None
-        assert host_proc.stdin is not None and host_proc.stdout is not None
-
         binding_by_lean = {b["lean"]: b for b in (cfg.get("bindings") or []) if b.get("lean")}
         total_checked = 0
         baseline_cases: Dict[str, List[Tuple[List[Any], Any]]] = {}
@@ -1875,39 +2118,67 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
                     )
 
                 req = {"id": case_num, "fn": fname, "args": case_args}
-                req_line = json.dumps(req) + "\n"
+                req_line = json.dumps(req)
                 send_to_host = args.case is None or case_num == args.case
+                replay_hint = f"replay: ldd verify --cases {args.cases} --seed {args.seed} --case {case_num}"
 
-                lean_proc.stdin.write(req_line)
-                lean_proc.stdin.flush()
+                lean_send_err = lean_proc.send(req_line)
+                if lean_send_err:
+                    return fail(
+                        f"Lean runner exited unexpectedly at {fname} case #{case_num}: {lean_proc.stderr_tail().strip()}"
+                    )
                 if send_to_host:
-                    host_proc.stdin.write(req_line)
-                    host_proc.stdin.flush()
+                    host_send_err = host_proc.send(req_line)
+                    if host_send_err:
+                        return fail(
+                            f"Host runner exited unexpectedly at {fname} case #{case_num}: "
+                            f"{host_proc.stderr_tail().strip()}"
+                        )
 
-                lean_line = lean_proc.stdout.readline()
-                if not lean_line:
-                    err_s = lean_proc.stderr.read() if lean_proc.stderr else ""
-                    return fail(f"Lean runner exited unexpectedly at {fname} case #{case_num}: {err_s}")
-
-                lean_resp = json.loads(lean_line)
+                lean_resp, _lean_status, lean_err = read_json_response(
+                    lean_proc,
+                    lean_timeout(args, first=lean_first),
+                    f"Lean {fname} case #{case_num}",
+                    prefix=None,
+                )
+                lean_first = False
+                if lean_resp is None:
+                    return fail(f"Lean {lean_err}")
                 if lean_resp.get("id") != case_num or not lean_resp.get("ok"):
                     return fail(f"Lean error on {fname} case #{case_num}: {lean_resp}")
                 lean_val = lean_resp["result"]
 
                 if send_to_host:
-                    host_resp, host_read_err = read_host_json_line(host_proc, f"{fname} case #{case_num}")
+                    host_wait = boot_timeout if host_first else eval_timeout
+                    host_first = False
+                    host_resp, host_status, host_read_err = read_json_response(
+                        host_proc, host_wait, f"{fname} case #{case_num}"
+                    )
                     if host_resp is None:
-                        return fail(host_read_err)
+                        if host_status == "timeout":
+                            print(f"  input: {json.dumps(case_args)}", file=sys.stderr)
+                            print(f"  {replay_hint}", file=sys.stderr)
+                            return fail(
+                                f"Host {host_read_err}; raise --timeout/--boot-timeout if the host is just slow."
+                            )
+                        return fail(f"Host {host_read_err}")
                     if host_resp.get("id") != case_num or not host_resp.get("ok"):
                         return fail(f"Host error on {fname} case #{case_num}: {host_resp}")
+                    if "result" not in host_resp:
+                        return fail(f"Host response for {fname} case #{case_num} is missing \"result\": {host_resp}")
 
                     host_val = host_resp["result"]
-                    if lean_val != host_val:
+                    if not json_strict_equal(lean_val, host_val):
                         print(f"ldd: MISMATCH in {fname} (seed={args.seed}, case={case_num})", file=sys.stderr)
                         print(f"  input: {json.dumps(case_args)}", file=sys.stderr)
                         print(f"  lean:  {json.dumps(lean_val)}", file=sys.stderr)
                         print(f"  host:  {json.dumps(host_val)}", file=sys.stderr)
-                        print(f"  replay: ldd verify --cases {args.cases} --seed {args.seed} --case {case_num}", file=sys.stderr)
+                        if lean_val == host_val:
+                            print(
+                                "  note:  values are loosely equal but JSON types differ (e.g. bool vs number, int vs float)",
+                                file=sys.stderr,
+                            )
+                        print(f"  {replay_hint}", file=sys.stderr)
                         return 1
 
                     results.append(lean_val)
@@ -1967,38 +2238,27 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
                 if thin:
                     print(f"[WARN] Thin coverage (<1%) in {fname}: {', '.join(thin)} (consider adding \"seedInputs\" in ldd.json)")
 
-        print(f"All LDD auto-fuzz checks passed ({total_checked} total evaluations).")
+        if args.case is not None:
+            print(f"Single-case replay passed (case #{args.case}, seed={args.seed}; {total_checked} host evaluations).")
+        else:
+            print(f"All LDD auto-fuzz checks passed ({total_checked} total evaluations).")
 
         if args.mutate:
-            try:
-                if lean_proc.stdin:
-                    lean_proc.stdin.close()
-                lean_proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                lean_proc.kill()
+            lean_proc.close(timeout=5)
             if lang == "custom":
-                try:
-                    if host_proc.stdin:
-                        host_proc.stdin.close()
-                    host_proc.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    host_proc.kill()
-                return run_mutation_check(cwd, cfg, lang, reflection, None, baseline_cases, args)
-            return run_mutation_check(cwd, cfg, lang, reflection, host_proc, baseline_cases, args)
+                # hostCommand mutation spawns one fresh worker per mutant.
+                host_proc.close(timeout=5)
+                host_holder["host"] = None
+            return run_mutation_check(cwd, cfg, lang, host_holder, tmp_bindings_path, baseline_cases, args)
 
         return 0
     finally:
-        for p in (lean_proc, host_proc):
-            try:
-                if p.stdin:
-                    p.stdin.close()
-            except OSError:
-                pass
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-        if tmp_bindings_path and tmp_bindings_path.exists():
+        lean_proc.close(timeout=5)
+        final_host = host_holder.get("host")
+        for p in {id(host_proc): host_proc, id(final_host): final_host}.values():
+            if p is not None:
+                p.close(timeout=5)
+        if tmp_bindings_path.exists():
             tmp_bindings_path.unlink()
         if runner_path.exists():
             runner_path.unlink()
@@ -2025,7 +2285,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
             return audit_rc
 
     state_file = sample_state_path(cwd)
-    if state_file.exists():
+    if not state_file.exists():
+        if not os.environ.get("CI"):
+            print(
+                "[WARN] No prior `ldd sample` record found for this workspace — run `ldd sample` and confirm "
+                "scenarios with the reviewer before relying on `ldd verify`."
+            )
+    else:
         try:
             saved_hash = json.loads(state_file.read_text(encoding="utf-8")).get("formalHash")
             if saved_hash and saved_hash != compute_formal_spec_hash(cwd, cfg):
@@ -2044,6 +2310,26 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return run_auto_fuzz_verify(cwd, cfg, lake_bin, args)
 
 
+def positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {raw!r}")
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1 (got {val})")
+    return val
+
+
+def positive_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number of seconds, got {raw!r}")
+    if not (val > 0):
+        raise argparse.ArgumentTypeError(f"must be > 0 (got {raw})")
+    return val
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ldd", description="Lean-Driven Development (LDD) CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2056,23 +2342,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_sample = sub.add_parser("sample", help="Kernel-audit and evaluate Lean spec on boundary or --input scenarios")
-    p_sample.add_argument("--count", type=int, default=8)
+    p_sample.add_argument("--count", type=positive_int, default=8)
     p_sample.add_argument("--seed", type=int, default=20261211)
     p_sample.add_argument("--fn", default=None, help="Lean function to sample (e.g. MyApp.Policy.decide)")
     p_sample.add_argument("--input", action="append", default=None, help="JSON input value (repeatable)")
     p_sample.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_sample.add_argument("--skip-audit", action="store_true")
+    p_sample.add_argument(
+        "--timeout", type=positive_float, default=5.0, help="Per-evaluation deadline in seconds (Lean gets 6x, min 30s)"
+    )
     p_sample.set_defaults(func=cmd_sample)
 
     p_verify = sub.add_parser("verify", help="Run kernel audit, type-driven differential auto-fuzzing, and optional --mutate")
-    p_verify.add_argument("--cases", type=int, default=2000)
+    p_verify.add_argument("--cases", type=positive_int, default=2000)
     p_verify.add_argument("--seed", type=int, default=20261211)
     p_verify.add_argument("--case", type=int, default=None)
     p_verify.add_argument("--mutate", action="store_true", help="Run automated host-code mutation check")
-    p_verify.add_argument("--max-mutants", type=int, default=12)
+    p_verify.add_argument("--max-mutants", type=positive_int, default=12)
     p_verify.add_argument("--strict-mutate", action="store_true", help="Fail if any mutant survives")
     p_verify.add_argument("--update-lock", action="store_true", help="Create or update formal/theorems.lock.json")
     p_verify.add_argument("--skip-audit", action="store_true")
+    p_verify.add_argument(
+        "--timeout",
+        type=positive_float,
+        default=5.0,
+        help="Per-evaluation host deadline in seconds; during --mutate a timeout kills the mutant (default 5)",
+    )
+    p_verify.add_argument(
+        "--load-timeout",
+        type=positive_float,
+        default=15.0,
+        help="Deadline in seconds for loading/compiling each mutant (default 15)",
+    )
+    p_verify.add_argument(
+        "--boot-timeout",
+        type=positive_float,
+        default=60.0,
+        help="Deadline in seconds for a freshly started host's first response, e.g. `mix run` compiling (default 60)",
+    )
     p_verify.set_defaults(func=cmd_verify)
 
     return parser

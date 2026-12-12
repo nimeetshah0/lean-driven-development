@@ -10,26 +10,29 @@ description: >-
 
 # Lean-Driven Development (LDD)
 
-Write pure business-logic specs in Lean 4 first, validate concrete scenarios with a non-engineer via `ldd sample`, then implement host code verified by `ldd verify` auto-fuzzing.
+Write pure business-logic specs in Lean 4 first, get a human to sign off concrete scenarios from `ldd sample`, then implement host code verified by `ldd verify` auto-fuzzing.
+
+**Running the CLI:** use `ldd` if it is on `PATH`, otherwise `<plugin-root>/bin/ldd` (the plugin root is two directories above this `SKILL.md`). Always run it from the directory that contains `ldd.json`.
 
 ## Step 1: Triage & Clarify
 
-Use LDD **only** for a small, pure, discrete, high-consequence decision or state-machine core (billing, pricing, quotas, permissions, entitlements, routing/eligibility, counters, reconciliation). Skip Lean for UI, I/O, CRUD plumbing, formatting, or floating-point math — use host unit/property tests instead.
+Use LDD **only** for a small, pure, discrete, high-consequence decision or state-machine core (billing, pricing, quotas, permissions, entitlements, routing/eligibility, counters, reconciliation). Skip Lean for UI, I/O, CRUD plumbing, formatting, or floating-point math; use host unit/property tests for those.
 
 - Supported auto-fuzz types: `Int`, `Nat`, `Bool`, `String`, `Option`, `List`, `Array`, `structure`, nullary `inductive` enums (Lean 4 core/`Std` only, no `Mathlib`).
 - Run `ldd init` if `ldd.json` is missing.
 - Ask one focused batch of clarifying questions on: boundaries (`0`, negative, `limit ± 1`, `none`, empty lists), precedence rules, and safety invariants.
 
-## Step 2: Lean Spec & Non-Engineer Walkthrough (`ldd sample` — HUMAN GATE)
+## Step 2: Lean Spec & Non-Engineer Walkthrough (`ldd sample`, HUMAN GATE)
 
-Write pure types, decision functions, and universal safety theorems in `formal/<Namespace>/<Flow>.lean` **before** any host code. Forbid `sorry`, `admit`, `native_decide`, custom `axiom`, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`, and `opaque`.
-- **One shared `formal/` Lake project per repo:** never create per-flow subprojects (`formal/<flow>/lakefile.toml`, `lean-toolchain`, `README.md`, or root barrel files). Put each new flow in **one** `.lean` file (`formal/<Namespace>/<Flow>.lean`; only split if >350 lines).
+Write pure types, decision functions, and universal safety theorems about the bound functions in `formal/<Namespace>/<Flow>.lean` **before** any host code. Forbid `sorry`, `admit`, `native_decide`, custom `axiom`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `unsafe`, `partial`, and `opaque`, including on `private` declarations.
+- **One shared `formal/` Lake project per repo:** never create per-flow subprojects (`formal/<flow>/lakefile.toml`, `lean-toolchain`, `README.md`, or root barrel files). Put each new flow in **one** `.lean` file (only split if >350 lines).
+- **Namespace = path:** `<Namespace>` must be the library named in `formal/lakefile.toml` (`globs = ["<Namespace>.+"]`); files outside `formal/<Namespace>/` are not built. Declare `namespace <Namespace>.<Flow>` so a binding `<Namespace>.<Flow>.fn` maps to module `<Namespace>.<Flow>`.
 
-1. Run `ldd sample --fn <Module.fn> --json` (and optional `--input '<json>'` for tricky scenarios). `ldd sample` runs `lake build` + kernel audit automatically. Never hand-simulate Lean outputs.
-2. Translate the results into a **Plain-English Scenario Walkthrough** readable by a non-engineer (zero code jargon, function/theorem names, internal tags, raw JSON, or `"same as #2"` back-references; use everyday units like `"$100"` instead of `10000` cents):
+1. Run `ldd sample --fn <Namespace.Flow.fn> --json` (add `--input '<json>'` for tricky scenarios). It runs `lake build` + kernel audit automatically; audit warnings (e.g. `nat_saturating_sub`) appear on stderr, so read them. Never hand-simulate Lean outputs.
+2. Translate the results into a **Plain-English Scenario Walkthrough** a non-engineer can read. Use no code jargon, function or theorem names, internal tags, raw JSON, or `"same as #2"` back-references. Use everyday units (`"$100"`, not `10000` cents):
    - **Decisions Worth Double-Checking (2–4 cards):** Situation / What happens / Confirm (direct yes/no question).
    - **Standard Cases (3–5 bullets):** One standalone sentence per case (setup → outcome).
-3. Fix the Lean spec and re-run `ldd sample` if any scenario is rejected.
+3. **STOP. Wait for explicit user approval of the walkthrough before writing any host code.** If a scenario is rejected, fix the Lean spec, re-run `ldd sample`, and ask again. If no human is available (autonomous or batch run), do not proceed to Step 3; report the walkthrough as pending approval.
 
 ## Step 3: Implement Host Code & Auto-Fuzz (`ldd verify`)
 
@@ -37,16 +40,24 @@ Isolate pure logic in an I/O-free file (Functional Core / Imperative Shell), add
 ```json
 { "bindings": [{ "lean": "MyApp.Policy.decide", "host": "src/policy.ts#decide" }] }
 ```
-Run `ldd verify` until green (kernel-audits Lean and runs output-guided evolutionary fuzzing across 2,000+ boundary, shared-ID, and mutated inputs against both Lean and host). If `ldd verify` reports uncovered or thin (`<1%`) coverage on a narrow precondition, add `"seedInputs": [...]` to that binding in `ldd.json`.
+Run `ldd verify` until green. It kernel-audits Lean and runs output-guided evolutionary fuzzing over 2,000+ boundary, shared-ID, and mutated inputs against both Lean and host. If it reports uncovered or thin (`<1%`) coverage on a narrow precondition, add `"seedInputs": [...]` to that binding.
 
 ## Step 4: Mutation Check (New Bindings)
 
-On a brand-new binding or first adoption, run `ldd verify --mutate` so the CLI automatically tests host-code mutations without editing repo files. If the repo opts into `formal/theorems.lock.json`, run `ldd verify --update-lock` when intentionally changing theorem signatures.
+On a brand-new binding or first adoption, run `ldd verify --mutate`. Treat `[SURVIVED]` mutants as missing coverage: add `seedInputs` or explain each survivor to the user.
+
+## Evidence Rules (never bypass)
+
+- Only a full `ldd verify` (default `--cases`, no `--skip-audit`, no `--case N`) counts as final evidence. `--case N` is for replaying one mismatch; `--skip-audit` and lowered `--cases` are for local debugging only.
+- Never weaken, delete, or rename a safety theorem, and never run `ldd verify --update-lock`, without explicit user approval. Show the old and new theorem statements when asking. If the CLI suggests `--update-lock`, ask the user first.
+- Never edit the Lean spec to make a host mismatch disappear unless the user has approved the rule change (re-run Step 2).
 
 ## Binding Options
 
+Top-level `ldd.json` keys: `bindings`, `hostCommand`, `formalDir`, `lockFile`, `auditModules`. Per-binding keys: `lean`, `host`, `seedInputs`, `source`, `keyStyle`, `enumStyle`, `argStructs`.
+
 | Host | Binding `"host"` format | Notes |
 | --- | --- | --- |
-| TypeScript | `"path/to/file.ts#exportName"` | Plain JSON values, `null` for `Option`, ints within `±(2^53 - 1)` |
-| Elixir | `"MyApp.Mod.fun/1"` | Runs `mix run --no-start`; auto-maps `camelCase` ↔ `snake_case` atoms & enums; optional `"keyStyle"`, `"enumStyle"`, `"argStructs"` |
-| Any other | Any identifier + `"hostCommand": "<cmd>"` | JSON lines on stdin, `LDD_JSON:<json>` on stdout; optional `"source": "<file>"` for `--mutate` |
+| TypeScript | `"path/to/file.ts#exportName"` | Node ≥ 22.18 native type-stripping (erasable syntax, explicit `.ts` relative imports); `null` for `Option`; ints within `±(2^53 - 1)` |
+| Elixir | `"MyApp.Mod.fun/1"` | Runs `mix run --no-start`; auto-maps `camelCase` ↔ `snake_case` atoms & enums; per-binding `"keyStyle"`, `"enumStyle"`, `"argStructs"` |
+| Any other | Any identifier, plus **top-level** `"hostCommand": "<cmd>"` | JSON lines on stdin, `LDD_JSON:<json>` on stdout; per-binding `"source": "<file>"` enables `--mutate` |

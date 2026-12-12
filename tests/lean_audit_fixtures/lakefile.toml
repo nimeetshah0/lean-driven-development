@@ -1,5 +1,5 @@
 name = "audit_fixtures"
-defaultTargets = ["Clean", "BadSorry", "BadAdmit", "BadAxiom", "BadNativeDecide", "BadImplementedBy", "BadPartial", "BadNoTheorems", "BadTrivialTheorem", "WarnNatSub"]
+defaultTargets = ["Clean", "BadSorry", "BadAdmit", "BadAxiom", "BadNativeDecide", "BadImplementedBy", "BadPartial", "BadNoTheorems", "BadTrivialTheorem", "WarnNatSub", "BadPrivateSorry", "BadPrivateImplementedBy", "BadSubstringName", "BadDefSorry", "BadExtOnly", "BadCsimp", "BadSkipKernelTC", "BadTrivialUnfold", "WarnNatSubWF"]
 
 [[lean_lib]]
 name = "Clean"
@@ -30,3 +30,30 @@ name = "BadTrivialTheorem"
 
 [[lean_lib]]
 name = "WarnNatSub"
+
+[[lean_lib]]
+name = "BadPrivateSorry"
+
+[[lean_lib]]
+name = "BadPrivateImplementedBy"
+
+[[lean_lib]]
+name = "BadSubstringName"
+
+[[lean_lib]]
+name = "BadDefSorry"
+
+[[lean_lib]]
+name = "BadExtOnly"
+
+[[lean_lib]]
+name = "BadCsimp"
+
+[[lean_lib]]
+name = "BadSkipKernelTC"
+
+[[lean_lib]]
+name = "BadTrivialUnfold"
+
+[[lean_lib]]
+name = "WarnNatSubWF"

@@ -34,6 +34,23 @@ def run_cmd(cmd, cwd, check=False):
     )
 
 
+def scaffold_formal(proj, ns, rel_module, lean_src):
+    """Create formal/<ns>/<rel_module>.lean plus lean-toolchain and lakefile for namespace `ns`."""
+    mod_path = proj / "formal" / ns / f"{rel_module}.lean"
+    mod_path.parent.mkdir(parents=True, exist_ok=True)
+    (proj / "formal" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+    (proj / "formal" / "lakefile.toml").write_text(
+        f'name = "{ns.lower()}"\ndefaultTargets = ["{ns}"]\n\n[[lean_lib]]\nname = "{ns}"\nglobs = ["{ns}.+"]\n',
+        encoding="utf-8",
+    )
+    mod_path.write_text(lean_src, encoding="utf-8")
+    return mod_path
+
+
+def write_ldd_json(proj, cfg):
+    (proj / "ldd.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+
 class TestLddPlugin(unittest.TestCase):
     def test_manifests_version_and_trimmed_skill(self):
         manifest_paths = [
@@ -49,11 +66,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.4.2", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.5.0", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.4.2", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.5.0", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -140,6 +157,12 @@ class TestLddPlugin(unittest.TestCase):
             ("BadPartial", "opaque_or_partial_decl"),
             ("BadNoTheorems", "no_theorems"),
             ("BadTrivialTheorem", "trivial_theorem"),
+            ("BadPrivateSorry", "forbidden_axiom"),
+            ("BadPrivateImplementedBy", "implemented_by_override"),
+            ("BadSubstringName", "forbidden_axiom"),
+            ("BadDefSorry", "forbidden_axiom"),
+            ("BadExtOnly", "no_theorems"),
+            ("BadCsimp", "csimp_override"),
         ]
         for mod, expected_kind in expected_failures:
             res = run_cmd(
@@ -247,6 +270,9 @@ class TestLddPlugin(unittest.TestCase):
             )
 
             # 3. Auto-fuzz verify + automated --mutate (no manual edits to user file!)
+            tmp_dir = Path(tempfile.gettempdir())
+            leak_globs = ("ldd_runner_*.lean", "ldd_bindings_*.json", "ldd_mutant_*.ex")
+            before_tmp = {p for g in leak_globs for p in tmp_dir.glob(g)}
             res_verify = run_cmd([str(LDD_BIN), "verify", "--cases", "300", "--mutate"], cwd=proj)
             self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
             self.assertIn("300/300 cases", res_verify.stdout)
@@ -254,7 +280,8 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIn("[KILLED]", res_verify.stdout)
             self.assertEqual(ts_path.read_text(encoding="utf-8"), orig_ts)
             self.assertEqual(list((proj / "src").glob(".ldd_mutant_*")), [])
-            self.assertFalse((proj / "formal" / ".lake" / "ldd_runner.lean").exists())
+            after_tmp = {p for g in leak_globs for p in tmp_dir.glob(g)}
+            self.assertEqual(after_tmp - before_tmp, set(), "ldd leaked runner/bindings/mutant temp files")
 
             # Editing formal/*.lean after `ldd sample` triggers spec-drift warning on `ldd verify`
             spec_path.write_text(spec_src + "\n-- post-sample edit\n", encoding="utf-8")
@@ -676,6 +703,11 @@ class TestLddPlugin(unittest.TestCase):
             )
             self.assertNotEqual(res_replay.returncode, 0)
             self.assertIn("MISMATCH", res_replay.stderr)
+            orig_input = re.search(r"input: (.*)", res_bug.stderr)
+            replay_input = re.search(r"input: (.*)", res_replay.stderr)
+            self.assertIsNotNone(orig_input, res_bug.stderr)
+            self.assertIsNotNone(replay_input, res_replay.stderr)
+            self.assertEqual(orig_input.group(1), replay_input.group(1), "--case replay must reproduce the same input")
 
     def test_seed_inputs_and_thin_coverage_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -742,6 +774,211 @@ class TestLddPlugin(unittest.TestCase):
             self.assertEqual(res_seeded.returncode, 0, res_seeded.stderr + res_seeded.stdout)
             self.assertNotIn("[WARN] Uncovered return variant(s)", res_seeded.stdout)
             self.assertIn("[KILLED]", res_seeded.stdout)
+
+    def test_cli_rejects_non_positive_cases_and_max_mutants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for flag in ("--cases", "--max-mutants"):
+                res = run_cmd([str(LDD_BIN), "verify", flag, "0"], cwd=Path(tmp))
+                self.assertNotEqual(res.returncode, 0, f"{flag} 0 must be rejected")
+                self.assertIn("must be >= 1", res.stderr)
+            res_neg = run_cmd([str(LDD_BIN), "verify", "--cases", "-5"], cwd=Path(tmp))
+            self.assertNotEqual(res_neg.returncode, 0)
+            res_timeout = run_cmd([str(LDD_BIN), "verify", "--timeout", "0"], cwd=Path(tmp))
+            self.assertNotEqual(res_timeout.returncode, 0)
+
+    def test_type_strict_parity_bool_int_float(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "strict_app"
+            scaffold_formal(
+                proj,
+                "Strict",
+                "Rules",
+                "namespace Strict.Rules\n"
+                "def isPos (x : Int) : Bool := decide (x > 0)\n"
+                "def double (x : Int) : Int := x * 2\n"
+                "theorem double_eq_add (x : Int) : double x = x + x := by\n"
+                "  unfold double; omega\n"
+                "end Strict.Rules\n",
+            )
+            (proj / "worker.py").write_text(
+                "import json, sys\n"
+                "mode = open('mode.txt').read().strip()\n"
+                "for line in sys.stdin:\n"
+                "    line = line.strip()\n"
+                "    if not line: continue\n"
+                "    req = json.loads(line)\n"
+                "    x = req['args'][0]\n"
+                "    if req['fn'].endswith('isPos'):\n"
+                "        res = (1 if x > 0 else 0) if mode == 'int_for_bool' else (x > 0)\n"
+                "    else:\n"
+                "        res = float(x * 2) if mode == 'float_for_int' else x * 2\n"
+                "    print('LDD_JSON:' + json.dumps({'id': req['id'], 'ok': True, 'result': res}), flush=True)\n",
+                encoding="utf-8",
+            )
+            write_ldd_json(
+                proj,
+                {
+                    "hostCommand": "python3 worker.py",
+                    "bindings": [
+                        {"lean": "Strict.Rules.isPos", "host": "is_pos", "source": "worker.py"},
+                        {"lean": "Strict.Rules.double", "host": "double", "source": "worker.py"},
+                    ],
+                },
+            )
+
+            (proj / "mode.txt").write_text("ok\n", encoding="utf-8")
+            res_ok = run_cmd([str(LDD_BIN), "verify", "--cases", "60"], cwd=proj)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+
+            (proj / "mode.txt").write_text("int_for_bool\n", encoding="utf-8")
+            res_bool = run_cmd([str(LDD_BIN), "verify", "--cases", "60", "--skip-audit"], cwd=proj)
+            self.assertNotEqual(res_bool.returncode, 0, "host 1/0 must not pass for Lean true/false")
+            self.assertIn("MISMATCH in Strict.Rules.isPos", res_bool.stderr)
+            self.assertIn("JSON types differ", res_bool.stderr)
+
+            (proj / "mode.txt").write_text("float_for_int\n", encoding="utf-8")
+            res_float = run_cmd([str(LDD_BIN), "verify", "--cases", "60", "--skip-audit"], cwd=proj)
+            self.assertNotEqual(res_float.returncode, 0, "host 2.0 must not pass for Lean Int 2")
+            self.assertIn("MISMATCH in Strict.Rules.double", res_float.stderr)
+            self.assertIn("JSON types differ", res_float.stderr)
+
+    def test_ts_undefined_return_stderr_flood_and_partial_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "opt_app"
+            scaffold_formal(
+                proj,
+                "Opt",
+                "Find",
+                "namespace Opt.Find\n"
+                "def pick (x : Nat) : Option Nat := if x > 5 then some x else none\n"
+                "theorem pick_small (x : Nat) (h : x ≤ 5) : pick x = none := by\n"
+                "  unfold pick\n"
+                "  split\n"
+                "  · omega\n"
+                "  · rfl\n"
+                "end Opt.Find\n",
+            )
+            (proj / "src").mkdir(parents=True)
+            # Returns `undefined` for none, floods stderr (>> 64KB pipe buffer), and writes partial
+            # stdout lines without a trailing newline: all three used to crash or hang `ldd verify`.
+            (proj / "src" / "pick.ts").write_text(
+                "export function pick(x) {\n"
+                "  process.stdout.write('noise-without-newline ');\n"
+                "  console.error('e'.repeat(2048));\n"
+                "  if (x > 5) return x;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            write_ldd_json(proj, {"bindings": [{"lean": "Opt.Find.pick", "host": "src/pick.ts#pick"}]})
+            res = run_cmd([str(LDD_BIN), "verify", "--cases", "200"], cwd=proj)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("200/200 cases", res.stdout)
+
+    def test_ts_infinite_loop_mutant_killed_by_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "loop_app"
+            scaffold_formal(
+                proj,
+                "Loop",
+                "Sum",
+                "namespace Loop.Sum\n"
+                "def sumTo (n : Nat) : Nat := n * (n + 1) / 2\n"
+                "theorem sumTo_nonneg (n : Nat) : 0 ≤ sumTo n := Nat.zero_le _\n"
+                "end Loop.Sum\n",
+            )
+            (proj / "src").mkdir(parents=True)
+            ts_src = (
+                "export function sumTo(n) {\n"
+                "  let total = 0;\n"
+                "  let i = n;\n"
+                "  while (i > 0) {\n"
+                "    total = total + i;\n"
+                "    i = i - 1;\n"
+                "  }\n"
+                "  return total;\n"
+                "}\n"
+            )
+            ts_path = proj / "src" / "sum.ts"
+            ts_path.write_text(ts_src, encoding="utf-8")
+            write_ldd_json(proj, {"bindings": [{"lean": "Loop.Sum.sumTo", "host": "src/sum.ts#sumTo"}]})
+            res = run_cmd([str(LDD_BIN), "verify", "--cases", "60", "--mutate", "--timeout", "1"], cwd=proj)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("via timeout", res.stdout)
+            self.assertIn("via mismatch", res.stdout)
+            self.assertEqual(ts_path.read_text(encoding="utf-8"), ts_src)
+            self.assertEqual(list((proj / "src").glob(".ldd_mutant_*")), [])
+
+    def test_update_lock_refuses_to_write_on_failed_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "lock_app"
+            scaffold_formal(
+                proj,
+                "Lock",
+                "Bad",
+                "namespace Lock.Bad\n"
+                "def f (x : Int) : Int := x\n"
+                "theorem bad (x : Int) : f x = x + 1 := by sorry\n"
+                "end Lock.Bad\n",
+            )
+            write_ldd_json(proj, {"bindings": []})
+            res = run_cmd([str(LDD_BIN), "verify", "--update-lock"], cwd=proj)
+            self.assertNotEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("Refusing to update theorem lockfile", res.stderr)
+            self.assertFalse((proj / "formal" / "theorems.lock.json").exists())
+
+    def test_sample_json_routes_audit_warnings_to_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "sub_app"
+            scaffold_formal(
+                proj,
+                "Sub",
+                "Calc",
+                "namespace Sub.Calc\n"
+                "def remaining (total used : Nat) : Nat := total - used\n"
+                "theorem remaining_le (total used : Nat) : remaining total used ≤ total := by\n"
+                "  unfold remaining; omega\n"
+                "end Sub.Calc\n",
+            )
+            write_ldd_json(proj, {"bindings": []})
+            res = run_cmd(
+                [str(LDD_BIN), "sample", "--fn", "Sub.Calc.remaining", "--json", "--count", "3"], cwd=proj
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(len(json.loads(res.stdout)), 3)
+            self.assertIn("[WARN:nat_saturating_sub]", res.stderr)
+
+    def test_extends_structure_reflects_as_flat_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "ext_app"
+            scaffold_formal(
+                proj,
+                "Ext",
+                "Shapes",
+                "namespace Ext.Shapes\n"
+                "structure Base where\n"
+                "  a : Nat\n"
+                "structure Wide extends Base where\n"
+                "  b : Nat\n"
+                "def total (w : Wide) : Nat := w.a + w.b\n"
+                "theorem total_ge_b (w : Wide) : w.b ≤ total w := by\n"
+                "  unfold total; omega\n"
+                "end Ext.Shapes\n",
+            )
+            write_ldd_json(proj, {"bindings": []})
+            res = run_cmd(
+                [
+                    str(LDD_BIN),
+                    "sample",
+                    "--fn",
+                    "Ext.Shapes.total",
+                    "--json",
+                    "--input",
+                    json.dumps({"a": 2, "b": 3}),
+                ],
+                cwd=proj,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(json.loads(res.stdout)[0]["output"], 5)
 
 
 if __name__ == "__main__":

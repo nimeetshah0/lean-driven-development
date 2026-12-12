@@ -1,23 +1,37 @@
 defmodule Ldd.HostCodec do
-  if Code.ensure_loaded?(:json) do
-    def encode!(term) do
-      :json.encode(term, &encode_value/2) |> IO.iodata_to_binary()
-    end
+  @codec_error "host_elixir: no JSON codec available. Use OTP >= 27 (built-in :json) or add {:jason, \"~> 1.4\"} to your mix.exs deps."
 
-    def decode!(bin) do
-      bin |> :json.decode() |> null_to_nil()
-    end
+  def codec_error_message, do: @codec_error
 
-    defp encode_value(nil, _encoder), do: "null"
-    defp encode_value(other, encoder), do: :json.encode_value(other, encoder)
+  cond do
+    Code.ensure_loaded?(:json) ->
+      def available?, do: true
 
-    defp null_to_nil(:null), do: nil
-    defp null_to_nil(list) when is_list(list), do: Enum.map(list, &null_to_nil/1)
-    defp null_to_nil(map) when is_map(map), do: Map.new(map, fn {k, v} -> {k, null_to_nil(v)} end)
-    defp null_to_nil(other), do: other
-  else
-    def encode!(term), do: Jason.encode!(term)
-    def decode!(bin), do: Jason.decode!(bin)
+      def encode!(term) do
+        :json.encode(term, &encode_value/2) |> IO.iodata_to_binary()
+      end
+
+      def decode!(bin) do
+        bin |> :json.decode() |> null_to_nil()
+      end
+
+      defp encode_value(nil, _encoder), do: "null"
+      defp encode_value(other, encoder), do: :json.encode_value(other, encoder)
+
+      defp null_to_nil(:null), do: nil
+      defp null_to_nil(list) when is_list(list), do: Enum.map(list, &null_to_nil/1)
+      defp null_to_nil(map) when is_map(map), do: Map.new(map, fn {k, v} -> {k, null_to_nil(v)} end)
+      defp null_to_nil(other), do: other
+
+    Code.ensure_loaded?(Jason) ->
+      def available?, do: true
+      def encode!(term), do: Jason.encode!(term)
+      def decode!(bin), do: Jason.decode!(bin)
+
+    true ->
+      def available?, do: false
+      def encode!(_term), do: raise(@codec_error)
+      def decode!(_bin), do: raise(@codec_error)
   end
 end
 
@@ -26,6 +40,11 @@ defmodule Ldd.HostRunner do
     cfg_path = List.last(argv)
     if is_nil(cfg_path) or not File.exists?(cfg_path) do
       IO.puts(:stderr, "Usage: mix run --no-start host_elixir.exs -- <bindings-json-file>")
+      System.halt(2)
+    end
+
+    unless Ldd.HostCodec.available?() do
+      IO.puts(:stderr, Ldd.HostCodec.codec_error_message())
       System.halt(2)
     end
 
@@ -53,16 +72,57 @@ defmodule Ldd.HostRunner do
         trimmed = String.trim(line)
 
         if trimmed != "" do
-          resp = handle_line(trimmed, dispatch)
-          IO.puts("LDD_JSON:" <> Ldd.HostCodec.encode!(resp))
+          IO.write("\nLDD_JSON:" <> safe_handle(trimmed, dispatch) <> "\n")
         end
 
         loop(dispatch)
     end
   end
 
+  # Never let a request crash the BEAM worker: bad JSON, throw/exit from host code,
+  # and un-encodable results (tuples, PIDs, invalid UTF-8, structs without encoders)
+  # are all reported as {ok: false} responses.
+  defp safe_handle(line, dispatch) do
+    req_id = extract_id(line)
+
+    resp =
+      try do
+        handle_line(line, dispatch)
+      rescue
+        e -> %{"id" => req_id, "ok" => false, "error" => Exception.message(e)}
+      catch
+        kind, val -> %{"id" => req_id, "ok" => false, "error" => "#{kind}: #{inspect(val)}"}
+      end
+
+    try do
+      Ldd.HostCodec.encode!(resp)
+    rescue
+      e -> encode_error(resp, "Unencodable host result: " <> Exception.message(e))
+    catch
+      kind, val -> encode_error(resp, "Unencodable host result: #{kind}: #{inspect(val)}")
+    end
+  end
+
+  defp encode_error(resp, msg) do
+    id = if is_map(resp), do: Map.get(resp, "id"), else: nil
+    id = if is_integer(id) or is_binary(id), do: id, else: nil
+    base = if is_map(resp) and Map.has_key?(resp, "cmd"), do: %{"cmd" => resp["cmd"]}, else: %{"id" => id}
+    Ldd.HostCodec.encode!(Map.merge(base, %{"ok" => false, "error" => msg}))
+  end
+
+  defp extract_id(line) do
+    case Regex.run(~r/"id"\s*:\s*(-?\d+)/, line) do
+      [_, digits] -> String.to_integer(digits)
+      _ -> nil
+    end
+  end
+
   defp handle_line(line, dispatch) do
     req = Ldd.HostCodec.decode!(line)
+
+    unless is_map(req) do
+      raise "Expected a JSON object request, got: #{inspect(req)}"
+    end
 
     case req["cmd"] do
       "load_mutant" ->
@@ -73,6 +133,9 @@ defmodule Ldd.HostRunner do
         rescue
           e ->
             %{"cmd" => "load_mutant", "ok" => false, "error" => Exception.message(e)}
+        catch
+          kind, val ->
+            %{"cmd" => "load_mutant", "ok" => false, "error" => "#{kind}: #{inspect(val)}"}
         end
 
       _ ->
@@ -114,6 +177,9 @@ defmodule Ldd.HostRunner do
         rescue
           e ->
             %{"id" => req_id, "ok" => false, "error" => Exception.message(e)}
+        catch
+          kind, val ->
+            %{"id" => req_id, "ok" => false, "error" => "#{kind}: #{inspect(val)}"}
         end
     end
   end

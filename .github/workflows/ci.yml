@@ -14,6 +14,7 @@ jobs:
   test:
     name: Manifests, CLI, Lean Kernel Audit, TypeScript & Elixir E2E
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 

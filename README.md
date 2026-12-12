@@ -6,20 +6,37 @@ Spec-first Lean 4 verification, kernel auditing, and type-driven differential au
 
 ## How It Works
 
-Write **only** your pure Lean spec (`formal/*.lean`), your pure host function, and a 1-line binding in `ldd.json` (`{"bindings": [{"lean": "...", "host": "..."}]}`):
+You write **only** three things: a pure Lean spec (`formal/<Namespace>/<Flow>.lean`), a pure host function, and a 1-line binding in `ldd.json` (`{"bindings": [{"lean": "...", "host": "..."}]}`):
 
 1. **Triage & Clarify (`SKILL.md`):** Decide if Lean is justified, then clarify boundaries, precedence, and invariants.
-2. **Pure Lean Spec & Non-Engineer Walkthrough (`ldd sample`):** Runs `lake build` + kernel audit (`ldd-audit.lean` checks axioms, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`/`opaque`), then evaluates boundary and custom `--input` scenarios through compiled Lean for plain-English sign-off.
-3. **Output-Guided Auto-Fuzzing (`ldd verify`):** Audits Lean, reflects parameter/return types plus integer and string literal constants (`ldd-reflect.lean`), generates a temporary Lean runner, and runs output-guided evolutionary fuzzing with per-case shared value pools across 2,000+ inputs against both Lean and your host function (built-in TypeScript `node` and Elixir `mix run --no-start`, or any language via `hostCommand`). Emits uncovered/thin-coverage warnings and supports optional `"seedInputs"` per binding in `ldd.json`.
-4. **Automated Mutation Check (`ldd verify --mutate`):** Tests host-code mutations in memory/temp copies without modifying your repo files.
+2. **Pure Lean Spec & Non-Engineer Walkthrough (`ldd sample`):** Runs `lake build` + kernel audit (`ldd-audit.lean` checks axioms, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`/`opaque`), then evaluates boundary and custom `--input` scenarios through compiled Lean. The agent turns the results into a plain-English walkthrough and **waits for explicit human approval** before any host code is written.
+3. **Output-Guided Auto-Fuzzing (`ldd verify`):** Audits Lean, then reflects parameter/return types plus integer and string literal constants (`ldd-reflect.lean`). It generates a temporary Lean runner and runs output-guided evolutionary fuzzing with per-case shared value pools across 2,000+ inputs, against both Lean and your host function. Hosts: TypeScript via `node`, Elixir via `mix run --no-start`, or any language via `hostCommand`. Emits uncovered/thin-coverage warnings and supports optional `"seedInputs"` per binding in `ldd.json`.
+4. **Automated Mutation Check (`ldd verify --mutate`):** Mutates the bound host source and checks that the fuzz corpus kills each mutant (`--strict-mutate` fails on any survivor). File handling depends on the host:
+   - **TypeScript:** each mutant is a short-lived `.ldd_mutant_*` copy written next to the original (so relative imports resolve) and deleted right after. The original file is never modified.
+   - **Elixir:** mutants are compiled from a temp file in the system temp directory. The original file is never modified.
+   - **`hostCommand`:** the binding's `"source"` file is edited in place for each mutant. It is restored after every mutant and on `SIGINT`/`SIGTERM`, but commit or stash first and stop file watchers on that file.
+
+Agent guardrails (skill + `rules/AGENTS.md`):
+- `--skip-audit`, `--case N` replays, and lowered `--cases` never count as final evidence.
+- Theorems are never weakened or deleted, and `--update-lock` is never run, without explicit user approval.
+
+## Requirements
+
+- **Python ≥ 3.9** (runs `bin/ldd` → `scripts/ldd.py`)
+- **Lean 4 + `lake`** (via `elan`, `asdf`, `mise`, or Homebrew). `ldd init` pins your local Lean version in `formal/lean-toolchain`. Tested with `leanprover/lean4:v4.36.0`.
+- **TypeScript hosts:** Node ≥ 22.18 (native type-stripping). Host files must use erasable TypeScript syntax (no `enum`/`namespace`) and explicit `.ts` relative imports; path aliases are not resolved.
+- **Elixir hosts:** Elixir + Mix (OTP 27 `:json`, or the `Jason` dependency on older OTP).
+- **Other hosts:** any command set as top-level `"hostCommand"` in `ldd.json`.
 
 ## Harness Support Status
 
 | Harness | Manifest | Verification Status |
 | --- | --- | --- |
-| Antigravity | `plugin.json` | Tested locally |
-| Claude Code | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | Manifest & skills included |
+| Antigravity | `plugin.json`, `rules/AGENTS.md` | Tested locally |
+| Claude Code | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | Manifest & skills included (`bin/ldd` is added to `PATH`) |
 | OpenAI Codex | `.codex-plugin/plugin.json`, `.agents/plugins/marketplace.json` | Manifest & skills included |
+
+Where `ldd` is not on `PATH`, call it as `<plugin-root>/bin/ldd`. Always run it from the directory containing `ldd.json`.
 
 ## Install
 
@@ -28,6 +45,13 @@ Write **only** your pure Lean spec (`formal/*.lean`), your pure host function, a
 claude plugin marketplace add nimeetshah0/lean-driven-development
 claude plugin install lean-driven-development@lean-driven-development
 ```
+
+### OpenAI Codex
+```bash
+git clone https://github.com/nimeetshah0/lean-driven-development
+codex plugin marketplace add ./lean-driven-development
+```
+Then install `lean-driven-development` from the Codex plugin directory (`/plugins`).
 
 ### Antigravity
 Install into `~/.gemini/config/plugins/lean-driven-development/` (or run `agy plugin install https://github.com/nimeetshah0/lean-driven-development`).
