@@ -1,5 +1,5 @@
 name = "audit_fixtures"
-defaultTargets = ["Clean", "BadSorry", "BadAdmit", "BadAxiom", "BadNativeDecide", "BadImplementedBy", "BadPartial"]
+defaultTargets = ["Clean", "BadSorry", "BadAdmit", "BadAxiom", "BadNativeDecide", "BadImplementedBy", "BadPartial", "BadNoTheorems", "BadTrivialTheorem", "WarnNatSub"]
 
 [[lean_lib]]
 name = "Clean"
@@ -21,3 +21,12 @@ name = "BadImplementedBy"
 
 [[lean_lib]]
 name = "BadPartial"
+
+[[lean_lib]]
+name = "BadNoTheorems"
+
+[[lean_lib]]
+name = "BadTrivialTheorem"
+
+[[lean_lib]]
+name = "WarnNatSub"

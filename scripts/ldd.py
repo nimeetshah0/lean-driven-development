@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -415,6 +416,8 @@ def run_audit_and_lock(
             f"Kernel audit: {'PASS' if report.get('ok') else 'FAIL'} "
             f"({report.get('theoremCount', 0)} theorems across {', '.join(report.get('modules', []))})"
         )
+        for w in report.get("warnings", []):
+            print(f"  [WARN:{w['kind']}] {w['decl']}: {w['detail']}")
     for v in report.get("violations", []):
         print(f"  [VIOLATION:{v['kind']}] {v['decl']}: {v['detail']}", file=sys.stderr)
 
@@ -1106,6 +1109,26 @@ def find_coverage_warnings(ret_schema: Dict[str, Any], results: List[Any]) -> Tu
     return uncovered, thin
 
 
+def compute_formal_spec_hash(cwd: Path, cfg: Dict[str, Any]) -> str:
+    formal_dir = cwd / cfg.get("formalDir", "formal")
+    h = hashlib.sha256()
+    if formal_dir.exists():
+        for lean_file in sorted(formal_dir.rglob("*.lean")):
+            if ".lake" in lean_file.parts:
+                continue
+            rel = str(lean_file.relative_to(formal_dir))
+            h.update(rel.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(lean_file.read_bytes())
+            h.update(b"\x00")
+    return h.hexdigest()[:16]
+
+
+def sample_state_path(cwd: Path) -> Path:
+    repo_key = hashlib.sha256(str(cwd.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"ldd_sample_state_{repo_key}.json"
+
+
 def cmd_sample(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
     cfg, err = load_config(cwd)
@@ -1140,7 +1163,9 @@ def cmd_sample(args: argparse.Namespace) -> int:
     if reflection is None:
         return fail(r_err)
 
-    runner_path = formal_dir / ".lake" / "ldd_runner.lean"
+    fd, tmp_runner = tempfile.mkstemp(prefix="ldd_runner_", suffix=".lean")
+    os.close(fd)
+    runner_path = Path(tmp_runner)
     generate_lean_runner(reflection, runner_path)
 
     proc = subprocess.Popen(
@@ -1153,61 +1178,70 @@ def cmd_sample(args: argparse.Namespace) -> int:
     )
     assert proc.stdin is not None and proc.stdout is not None
 
-    custom_inputs: List[Any] = []
-    for raw_inp in (args.input or []):
-        try:
-            custom_inputs.append(json.loads(raw_inp))
-        except json.JSONDecodeError as exc:
-            proc.kill()
-            return fail(f"Invalid JSON passed to --input: {exc}")
+    try:
+        custom_inputs: List[Any] = []
+        for raw_inp in (args.input or []):
+            try:
+                custom_inputs.append(json.loads(raw_inp))
+            except json.JSONDecodeError as exc:
+                proc.kill()
+                return fail(f"Invalid JSON passed to --input: {exc}")
 
-    req_id = 0
-    records: List[Dict[str, Any]] = []
-    for fn_schema in reflection["functions"]:
-        if args.fn and fn_schema["name"] != args.fn:
-            continue
-        param_count = len(fn_schema.get("params", []))
-        if custom_inputs:
-            cases = []
-            for item in custom_inputs:
-                if param_count == 1:
-                    cases.append([item])
-                elif isinstance(item, list) and len(item) == param_count:
-                    cases.append(item)
-                else:
+        req_id = 0
+        records: List[Dict[str, Any]] = []
+        for fn_schema in reflection["functions"]:
+            if args.fn and fn_schema["name"] != args.fn:
+                continue
+            param_count = len(fn_schema.get("params", []))
+            if custom_inputs:
+                cases = []
+                for item in custom_inputs:
+                    if param_count == 1:
+                        cases.append([item])
+                    elif isinstance(item, list) and len(item) == param_count:
+                        cases.append(item)
+                    else:
+                        proc.kill()
+                        return fail(
+                            f"--input for {fn_schema['name']} (arity {param_count}) must be a JSON array of {param_count} args."
+                        )
+            else:
+                cases = generate_cases_for_fn(fn_schema, args.count, args.seed)
+
+            for case_args in cases:
+                req_id += 1
+                req = {"id": req_id, "fn": fn_schema["name"], "args": case_args}
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    err_out = proc.stderr.read() if proc.stderr else ""
                     proc.kill()
-                    return fail(
-                        f"--input for {fn_schema['name']} (arity {param_count}) must be a JSON array of {param_count} args."
-                    )
-        else:
-            cases = generate_cases_for_fn(fn_schema, args.count, args.seed)
+                    return fail(f"Lean runner exited unexpectedly: {err_out}")
+                resp = json.loads(line)
+                if not resp.get("ok"):
+                    proc.kill()
+                    return fail(f"Lean runner error: {resp.get('error')}")
+                inp_val = case_args[0] if len(case_args) == 1 else case_args
+                records.append(
+                    {
+                        "index": req_id,
+                        "fn": fn_schema["name"],
+                        "input": inp_val,
+                        "output": resp["result"],
+                    }
+                )
 
-        for case_args in cases:
-            req_id += 1
-            req = {"id": req_id, "fn": fn_schema["name"], "args": case_args}
-            proc.stdin.write(json.dumps(req) + "\n")
-            proc.stdin.flush()
-            line = proc.stdout.readline()
-            if not line:
-                err_out = proc.stderr.read() if proc.stderr else ""
-                proc.kill()
-                return fail(f"Lean runner exited unexpectedly: {err_out}")
-            resp = json.loads(line)
-            if not resp.get("ok"):
-                proc.kill()
-                return fail(f"Lean runner error: {resp.get('error')}")
-            inp_val = case_args[0] if len(case_args) == 1 else case_args
-            records.append(
-                {
-                    "index": req_id,
-                    "fn": fn_schema["name"],
-                    "input": inp_val,
-                    "output": resp["result"],
-                }
-            )
+        proc.stdin.close()
+        proc.wait()
+    finally:
+        if runner_path.exists():
+            runner_path.unlink()
 
-    proc.stdin.close()
-    proc.wait()
+    sample_state_path(cwd).write_text(
+        json.dumps({"formalHash": compute_formal_spec_hash(cwd, cfg)}) + "\n",
+        encoding="utf-8",
+    )
 
     if args.json:
         print(json.dumps(records, indent=2))
@@ -1751,7 +1785,9 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
     if lang_err or not lang:
         return fail(lang_err or "Cannot determine host language.")
 
-    runner_path = formal_dir / ".lake" / "ldd_runner.lean"
+    fd, tmp_runner = tempfile.mkstemp(prefix="ldd_runner_", suffix=".lean")
+    os.close(fd)
+    runner_path = Path(tmp_runner)
     generate_lean_runner(reflection, runner_path)
 
     lean_proc = subprocess.Popen(
@@ -1767,6 +1803,8 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
         lean_proc.kill()
         if tmp_bindings_path and tmp_bindings_path.exists():
             tmp_bindings_path.unlink()
+        if runner_path.exists():
+            runner_path.unlink()
         return fail(host_err)
 
     try:
@@ -1962,6 +2000,8 @@ def run_auto_fuzz_verify(cwd: Path, cfg: Dict[str, Any], lake_bin: str, args: ar
                 p.kill()
         if tmp_bindings_path and tmp_bindings_path.exists():
             tmp_bindings_path.unlink()
+        if runner_path.exists():
+            runner_path.unlink()
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -1983,6 +2023,17 @@ def cmd_verify(args: argparse.Namespace) -> int:
         audit_rc = run_audit_and_lock(cwd, cfg, lake_bin, update_lock=args.update_lock, quiet=False)
         if audit_rc != 0:
             return audit_rc
+
+    state_file = sample_state_path(cwd)
+    if state_file.exists():
+        try:
+            saved_hash = json.loads(state_file.read_text(encoding="utf-8")).get("formalHash")
+            if saved_hash and saved_hash != compute_formal_spec_hash(cwd, cfg):
+                print(
+                    "[WARN] Lean spec changed since last `ldd sample` — re-run `ldd sample` and re-confirm scenarios if rules changed."
+                )
+        except (OSError, json.JSONDecodeError):
+            pass
 
     bindings = cfg.get("bindings") or []
     if not bindings:

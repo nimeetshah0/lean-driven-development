@@ -40,6 +40,12 @@ structure Violation where
   detail : String
   deriving ToJson
 
+structure AuditWarning where
+  kind : String
+  decl : String
+  detail : String
+  deriving ToJson
+
 structure TheoremInfo where
   name : String
   type : String
@@ -52,6 +58,7 @@ structure AuditReport where
   theoremCount : Nat
   theorems : Array TheoremInfo
   violations : Array Violation
+  warnings : Array AuditWarning
   deriving ToJson
 
 private def getModuleForDecl (env : Environment) (n : Name) : Option Name :=
@@ -100,11 +107,20 @@ private def auditModules (env : Environment) (modNames : Array Name) : CoreM Aud
 
   let closure := collectUserClosure env rootDecls
   let mut violations : Array Violation := #[]
+  let mut warnings : Array AuditWarning := #[]
 
   for cName in closure.toList do
     if isCompilerGeneratedName cName then
       continue
     if let some cinfo := env.find? cName then
+      if let .defnInfo dinfo := cinfo then
+        let used := dinfo.value.getUsedConstants
+        if used.any (fun u => u == ``Nat.sub || u == ``instSubNat) then
+          warnings := warnings.push {
+            kind := "nat_saturating_sub"
+            decl := cName.toString
+            detail := "Uses Nat subtraction (saturates at 0: 3 - 5 = 0); prefer Int or make clamping explicit"
+          }
       if let some target := Lean.Compiler.getImplementedBy? env cName then
         violations := violations.push {
           kind := "implemented_by_override"
@@ -137,6 +153,13 @@ private def auditModules (env : Environment) (modNames : Array Name) : CoreM Aud
             detail := s!"Declares custom or non-standard axiom '{cName}'"
           }
 
+  if userTheorems.isEmpty then
+    violations := violations.push {
+      kind := "no_theorems"
+      decl := ", ".intercalate (modNames.toList.map (·.toString))
+      detail := "No theorems found in audited Lean modules; add at least one safety invariant theorem."
+    }
+
   let mut thmInfos : Array TheoremInfo := #[]
   for (thmName, cinfo) in userTheorems do
     let axNames ← Lean.collectAxioms thmName
@@ -149,6 +172,22 @@ private def auditModules (env : Environment) (modNames : Array Name) : CoreM Aud
           decl := thmName.toString
           detail := s!"Theorem depends on non-standard axiom '{ax}'"
         }
+    let trivialReason? ← Meta.MetaM.run' (Meta.forallTelescopeReducing cinfo.type fun _ body => do
+      if body.isConstOf ``True then
+        return some "Theorem concludes trivial `True`"
+      else if let some (_, lhs, rhs) := body.eq? then
+        if lhs == rhs then
+          return some "Theorem concludes tautological reflexive identity `x = x`"
+        else
+          return none
+      else
+        return none)
+    if let some reason := trivialReason? then
+      violations := violations.push {
+        kind := "trivial_theorem"
+        decl := thmName.toString
+        detail := reason
+      }
     let typeFmt ← Meta.MetaM.run' (Meta.ppExpr cinfo.type)
     thmInfos := thmInfos.push {
       name := thmName.toString
@@ -163,6 +202,7 @@ private def auditModules (env : Environment) (modNames : Array Name) : CoreM Aud
     theoremCount := sortedThms.size
     theorems := sortedThms
     violations := violations
+    warnings := warnings
   }
 
 def main (args : List String) : IO UInt32 := do

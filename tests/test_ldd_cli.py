@@ -49,11 +49,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.4.1", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.4.2", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.4.1", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.4.2", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -129,6 +129,7 @@ class TestLddPlugin(unittest.TestCase):
         clean_json = json.loads(clean.stdout.strip().splitlines()[-1])
         self.assertTrue(clean_json["ok"])
         self.assertEqual(clean_json["violations"], [])
+        self.assertEqual(clean_json["warnings"], [])
 
         expected_failures = [
             ("BadSorry", "forbidden_axiom"),
@@ -137,6 +138,8 @@ class TestLddPlugin(unittest.TestCase):
             ("BadNativeDecide", "forbidden_axiom"),
             ("BadImplementedBy", "implemented_by_override"),
             ("BadPartial", "opaque_or_partial_decl"),
+            ("BadNoTheorems", "no_theorems"),
+            ("BadTrivialTheorem", "trivial_theorem"),
         ]
         for mod, expected_kind in expected_failures:
             res = run_cmd(
@@ -148,6 +151,16 @@ class TestLddPlugin(unittest.TestCase):
             self.assertFalse(report["ok"])
             kinds = {v["kind"] for v in report["violations"]}
             self.assertIn(expected_kind, kinds, f"{mod} violations={report['violations']}")
+
+        warn_res = run_cmd(
+            ["lake", "env", "lean", "--run", str(AUDIT_SCRIPT), "--", "WarnNatSub"],
+            cwd=FIXTURES_DIR,
+        )
+        self.assertEqual(warn_res.returncode, 0, warn_res.stdout + warn_res.stderr)
+        warn_json = json.loads(warn_res.stdout.strip().splitlines()[-1])
+        self.assertTrue(warn_json["ok"])
+        warn_kinds = {w["kind"] for w in warn_json["warnings"]}
+        self.assertIn("nat_saturating_sub", warn_kinds, f"warnings={warn_json['warnings']}")
 
         # `ldd sample` must automatically block unsound specs containing `sorry`
         with tempfile.TemporaryDirectory() as tmp:
@@ -241,6 +254,14 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIn("[KILLED]", res_verify.stdout)
             self.assertEqual(ts_path.read_text(encoding="utf-8"), orig_ts)
             self.assertEqual(list((proj / "src").glob(".ldd_mutant_*")), [])
+            self.assertFalse((proj / "formal" / ".lake" / "ldd_runner.lean").exists())
+
+            # Editing formal/*.lean after `ldd sample` triggers spec-drift warning on `ldd verify`
+            spec_path.write_text(spec_src + "\n-- post-sample edit\n", encoding="utf-8")
+            res_drift = run_cmd([str(LDD_BIN), "verify", "--cases", "50"], cwd=proj)
+            self.assertEqual(res_drift.returncode, 0, res_drift.stderr + res_drift.stdout)
+            self.assertIn("[WARN] Lean spec changed since last", res_drift.stdout)
+            spec_path.write_text(spec_src, encoding="utf-8")
 
             # 4. Opt-in lockfile via `ldd verify --update-lock`
             res_lock = run_cmd([str(LDD_BIN), "verify", "--cases", "50", "--update-lock"], cwd=proj)
