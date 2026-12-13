@@ -14,7 +14,7 @@ description: >-
 
 Write pure business-logic specs in Lean 4 first, get a human to sign off concrete scenarios from `ldd sample`, then implement host code verified by `ldd verify` auto-fuzzing.
 
-**Running the CLI:** use `ldd` if it is on `PATH`, otherwise `<plugin-root>/bin/ldd` (the plugin root is two directories above this `SKILL.md`). Always run it from the directory that contains `ldd.json`.
+**Running the CLI:** use `ldd` if it is on `PATH`, otherwise `scripts/ldd` inside this skill's directory (next to this `SKILL.md`). Always run it from the directory that contains `ldd.json`.
 
 ## Step 1: Triage & Clarify
 

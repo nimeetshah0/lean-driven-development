@@ -10,7 +10,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LDD_BIN = REPO_ROOT / "bin" / "ldd"
-AUDIT_SCRIPT = REPO_ROOT / "scripts" / "ldd-audit.lean"
+SKILL_DIR = REPO_ROOT / "skills" / "lean-driven-development"
+SKILL_SCRIPTS = SKILL_DIR / "scripts"
+SKILL_LDD_BIN = SKILL_SCRIPTS / "ldd"
+AUDIT_SCRIPT = SKILL_SCRIPTS / "ldd-audit.lean"
 FIXTURES_DIR = REPO_ROOT / "tests" / "lean_audit_fixtures"
 
 
@@ -69,16 +72,18 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.7.0", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.7.1", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.7.0", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.7.1", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
-        self.assertFalse((REPO_ROOT / "skills" / "lean-driven-development" / "references").exists())
-        skill_path = REPO_ROOT / "skills" / "lean-driven-development" / "SKILL.md"
+        self.assertFalse((REPO_ROOT / "scripts").exists())
+        self.assertFalse((SKILL_DIR / "references").exists())
+        self.assertTrue(SKILL_LDD_BIN.exists())
+        skill_path = SKILL_DIR / "SKILL.md"
         self.assertTrue(skill_path.exists())
         self.assertLessEqual(len(skill_path.read_text(encoding="utf-8").splitlines()), 85)
 
@@ -222,7 +227,7 @@ class TestLddPlugin(unittest.TestCase):
             self.assertEqual(res_init.returncode, 0, res_init.stderr + res_init.stdout)
 
             # Write Lean spec BEFORE any host file or binding exists
-            spec_src = (REPO_ROOT / "scripts" / "templates" / "ExampleSpec.lean").read_text(encoding="utf-8").replace(
+            spec_src = (SKILL_SCRIPTS / "templates" / "ExampleSpec.lean").read_text(encoding="utf-8").replace(
                 "__PROJECT_NAMESPACE__", "AcmeBilling"
             )
             spec_path = proj / "formal" / "AcmeBilling" / "DiscountPolicy.lean"
@@ -257,7 +262,7 @@ class TestLddPlugin(unittest.TestCase):
             # 2. Now add pure TS host code and 1-line binding in zero-boilerplate ldd.json
             ts_path = proj / "src" / "discount_policy.ts"
             ts_path.parent.mkdir(parents=True, exist_ok=True)
-            orig_ts = (REPO_ROOT / "scripts" / "templates" / "ExampleHost.ts").read_text(encoding="utf-8")
+            orig_ts = (SKILL_SCRIPTS / "templates" / "ExampleHost.ts").read_text(encoding="utf-8")
             ts_path.write_text(orig_ts, encoding="utf-8")
             (proj / "ldd.json").write_text(
                 json.dumps(
@@ -1131,7 +1136,7 @@ class TestLddPlugin(unittest.TestCase):
     def test_fuzzer_anti_aliasing_template_literals_and_codegen_idents(self):
         import importlib.util
 
-        spec = importlib.util.spec_from_file_location("ldd_mod", REPO_ROOT / "scripts" / "ldd.py")
+        spec = importlib.util.spec_from_file_location("ldd_mod", SKILL_SCRIPTS / "ldd.py")
         ldd_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ldd_mod)
 
@@ -1194,6 +1199,25 @@ class TestLddPlugin(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertEqual(json.loads(res.stdout)[0]["output"], 42)
+
+    def test_self_contained_skill_bundle_works_standalone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            installed_skill = Path(tmp) / "installed_skill"
+            shutil.copytree(SKILL_DIR, installed_skill, ignore=shutil.ignore_patterns("__pycache__"))
+            solo_ldd = installed_skill / "scripts" / "ldd"
+            self.assertTrue(solo_ldd.exists())
+
+            proj = Path(tmp) / "solo_proj"
+            proj.mkdir()
+            res_init = run_cmd([str(solo_ldd), "init", "--example", "typescript", "--project-name", "SoloApp"], cwd=proj)
+            self.assertEqual(res_init.returncode, 0, res_init.stderr + res_init.stdout)
+
+            res_sample = run_cmd([str(solo_ldd), "sample", "--count", "4"], cwd=proj)
+            self.assertEqual(res_sample.returncode, 0, res_sample.stderr + res_sample.stdout)
+
+            res_verify = run_cmd([str(solo_ldd), "verify", "--cases", "50"], cwd=proj)
+            self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
+            self.assertIn("50/50 cases", res_verify.stdout)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-PLUGIN_ROOT = SCRIPT_DIR.parent
+SKILL_DIR = SCRIPT_DIR.parent
 TEMPLATES_DIR = SCRIPT_DIR / "templates"
 AUDIT_SCRIPT = SCRIPT_DIR / "ldd-audit.lean"
 REFLECT_SCRIPT = SCRIPT_DIR / "ldd-reflect.lean"

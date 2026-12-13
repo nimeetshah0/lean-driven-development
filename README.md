@@ -49,9 +49,9 @@ Agent guardrails (skill + `rules/AGENTS.md`):
 
 ## Requirements
 
-- **Python ≥ 3.9** (runs `bin/ldd` → `scripts/ldd.py`)
+- **Python ≥ 3.9** (runs `bin/ldd` or `skills/lean-driven-development/scripts/ldd` → `ldd.py`)
 - **Lean 4 + `lake`** (via `elan`, `asdf`, `mise`, or Homebrew). `ldd init` pins your local Lean version in `formal/lean-toolchain`. Tested with `leanprover/lean4:v4.36.0`.
-- **TypeScript hosts:** Node ≥ 22.18 (native type-stripping). Host files must use erasable TypeScript syntax (no `enum`/`namespace`) and explicit `.ts` relative imports; path aliases are not resolved. For brownfield TS repos with path aliases or extensionless imports, run via `"hostCommand": "npx tsx /path/to/plugin/scripts/host_ts.mjs \"$LDD_BINDINGS_FILE\""` (or `bun`).
+- **TypeScript hosts:** Node ≥ 22.18 (native type-stripping). Host files must use erasable TypeScript syntax (no `enum`/`namespace`) and explicit `.ts` relative imports; path aliases are not resolved. For brownfield TS repos with path aliases or extensionless imports, run via `"hostCommand": "npx tsx <skill-dir>/scripts/host_ts.mjs \"$LDD_BINDINGS_FILE\""` (or `bun`).
 - **Elixir hosts:** Elixir + Mix (OTP 27 `:json`, or the `Jason` dependency on older OTP).
 - **Other hosts:** any command set as top-level `"hostCommand"` in `ldd.json`.
 
@@ -62,10 +62,17 @@ Agent guardrails (skill + `rules/AGENTS.md`):
 | Antigravity | `plugin.json`, `rules/AGENTS.md` | Tested locally |
 | Claude Code | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | Manifest & skills included (`bin/ldd` is added to `PATH`) |
 | OpenAI Codex | `.codex-plugin/plugin.json`, `.agents/plugins/marketplace.json` | Manifest & skills included |
+| Cursor, Windsurf, Gemini CLI, etc. | `skills/lean-driven-development/` | Self-contained bundle via `npx skills add` |
 
-Where `ldd` is not on `PATH`, call it as `<plugin-root>/bin/ldd`. Always run it from the directory containing `ldd.json`.
+Where `ldd` is not on `PATH`, call it as `<skill-dir>/scripts/ldd` (or `<plugin-root>/bin/ldd`). Always run it from the directory containing `ldd.json`.
 
 ## Install
+
+### Any Agent (`npx skills` — Cursor, Windsurf, Gemini CLI, Claude Code, Codex)
+```bash
+npx skills add nimeetshah0/lean-driven-development
+```
+Installs the self-contained `skills/lean-driven-development/` bundle (including `SKILL.md` and `scripts/ldd`).
 
 ### Claude Code
 ```bash

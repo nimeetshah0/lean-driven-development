@@ -32,7 +32,7 @@ jobs:
           lake-package-directory: tests/lean_audit_fixtures
 
       - name: Check shell script syntax
-        run: bash -n bin/ldd
+        run: bash -n bin/ldd && bash -n skills/lean-driven-development/scripts/ldd
 
       - name: Run LDD test suite
         run: python3 -m unittest discover -s tests -v
