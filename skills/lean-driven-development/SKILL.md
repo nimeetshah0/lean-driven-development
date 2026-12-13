@@ -1,11 +1,13 @@
 ---
 name: lean-driven-development
 description: >-
-  Spec-first Lean-Driven Development (LDD) workflow for pure business-logic
-  modules in TypeScript, Elixir, or any host language via `hostCommand`. Uses
-  `ldd init` for setup, `ldd sample` for kernel-audited concrete boundary
-  sign-off, and `ldd verify` (with `--mutate`) for type-driven differential
-  auto-fuzzing.
+  Use when implementing or modifying pure, discrete business-logic or
+  state-machine rules (billing, pricing, quotas, permissions, entitlements,
+  routing, counters) or when `ldd.json` or `formal/` exists in the repo. Do NOT
+  use for UI, I/O, CRUD plumbing, floating-point math, or async concurrency
+  races. Drives spec-first Lean 4 verification (`ldd init`, `ldd sample`
+  human-gated walkthrough, and `ldd verify --mutate` differential
+  auto-fuzzing).
 ---
 
 # Lean-Driven Development (LDD)
@@ -19,6 +21,7 @@ Write pure business-logic specs in Lean 4 first, get a human to sign off concret
 Use LDD **only** for a small, pure, discrete, high-consequence decision or state-machine core (billing, pricing, quotas, permissions, entitlements, routing/eligibility, counters, reconciliation). Skip Lean for UI, I/O, CRUD plumbing, formatting, floating-point math, or **async concurrency / distributed race conditions** (use host unit/property tests, or TLA+/Quint model checking for concurrency/interleavings).
 
 - Supported auto-fuzz types: `Int`, `Nat`, `Bool`, `String`, `Option`, `List`, `Array`, `structure`, nullary `inductive` enums (Lean 4 core/`Std` only, no `Mathlib`).
+- Model discriminated unions / Elixir tagged tuples as a `structure` with a nullary `inductive` tag + `Option` payload fields (plus a theorem tying payload presence to the tag).
 - Run `ldd init` if `ldd.json` is missing.
 - Ask one focused batch of clarifying questions on: boundaries (`0`, negative, `limit ± 1`, `none`, empty lists), precedence rules, and safety invariants.
 
@@ -28,7 +31,7 @@ Write pure types, decision functions, and universal safety theorems about the bo
 - **One shared `formal/` Lake project per repo:** never create per-flow subprojects (`formal/<flow>/lakefile.toml`, `lean-toolchain`, `README.md`, or root barrel files). Put each new flow in **one** `.lean` file (only split if >350 lines).
 - **Namespace = path:** `<Namespace>` must be the library named in `formal/lakefile.toml` (`globs = ["<Namespace>.+"]`); files outside `formal/<Namespace>/` are not built. Declare `namespace <Namespace>.<Flow>` so a binding `<Namespace>.<Flow>.fn` maps to module `<Namespace>.<Flow>`.
 - **Minimal spec boundary:** Model only the core decision/state-machine functions and only fields the rules actually inspect (keep pass-through IDs/metadata and trivial helpers in the host shell + unit tests). Omit unused `deriving` clauses (`Repr` is not needed by `ldd`).
-- **High-value, compact proofs:** Prove the **hardest** cross-cutting safety invariant first (bounds, monotonicity, order independence, never-violated policies) so spec flaws fail early; skip single-`if` branch-echo lemmas. Once green, do a quick proof-golf pass (`decide`, `simp [fn]; split <;> omega`, `grind`). If a Lean LSP tool (`lean-lsp-mcp` / `lean-lsp-plugin`) is available, use it for live goal-state feedback instead of repeated full builds; if none is loaded and a proof hits multiple compile retries, mention once to the user that installing `lean-lsp-mcp` (`claude mcp add lean-lsp -- uvx lean-lsp-mcp`) speeds up proof iteration.
+- **High-value, compact proofs:** Prove the **hardest** cross-cutting safety invariant first (bounds, monotonicity, order independence, never-violated policies) so spec flaws fail early; skip single-`if` branch-echo lemmas. Once green, do a quick proof-golf pass (`decide`, `simp [fn]; split <;> omega`, `grind`). If a Lean LSP tool (`lean-lsp-mcp` / `lean-lsp-plugin`) is available, use it for live goal-state feedback instead of repeated full builds; if none is loaded and a proof hits multiple compile retries, mention once to the user that installing `lean-lsp-mcp` (see the plugin README for Claude Code, Codex, or Antigravity setup) speeds up proof iteration.
 
 1. Run `ldd sample --fn <Namespace.Flow.fn> --json` (add `--input '<json>'` for tricky scenarios). It runs `lake build` + kernel audit automatically; audit warnings (e.g. `nat_saturating_sub`) appear on stderr, so read them. Never hand-simulate Lean outputs.
 2. Translate the results into a **Plain-English Scenario Walkthrough** a non-engineer can read. Use no code jargon, function or theorem names, internal tags, raw JSON, or `"same as #2"` back-references. Use everyday units (`"$100"`, not `10000` cents):
@@ -50,8 +53,8 @@ On a brand-new binding or first adoption, run `ldd verify --mutate --markdown` (
 
 ## Evidence Rules (never bypass)
 
-- Only a full `ldd verify` (default `--cases`, no `--skip-audit`, no `--case N`) counts as final evidence. `--case N` is for replaying one mismatch; `--skip-audit` and lowered `--cases` are for local debugging only.
-- Never weaken, delete, or rename a safety theorem, and never run `ldd verify --update-lock`, without explicit user approval. Show the old and new theorem statements when asking. If the CLI suggests `--update-lock`, ask the user first.
+- Only a full `ldd verify` (default `--cases`, no `--skip-audit`, no `--case N`) counts as final evidence; `CI=true` enforces this and rejects `--skip-audit`, `--update-lock`, `--case`, and `--cases < 2000`.
+- `ldd verify` auto-creates and appends to `formal/theorems.lock.json` (with elaborated AST hashes). Never weaken, delete, or rename a locked theorem, and never run `ldd verify --update-lock`, without explicit user approval. Show the old and new theorem statements when asking.
 - Never edit the Lean spec to make a host mismatch disappear unless the user has approved the rule change (re-run Step 2).
 
 ## Binding Options

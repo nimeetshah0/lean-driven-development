@@ -6,6 +6,7 @@ import collections
 import hashlib
 import itertools
 import json
+import math
 import os
 import queue
 import random
@@ -37,9 +38,13 @@ def fail(msg: str, code: int = 1) -> int:
 HOST_PREFIX = "LDD_JSON:"
 LEAN_BOOT_TIMEOUT_S = 300.0
 LEAN_LSP_HINT = (
-    "Tip (optional): add a Lean LSP MCP for faster proof iteration "
-    "(e.g. `claude mcp add lean-lsp -- uvx lean-lsp-mcp`)."
+    "Tip (optional): add `lean-lsp-mcp` (`uvx lean-lsp-mcp`) to your MCP config "
+    "for faster proof iteration (see README for Claude Code / Codex / Antigravity)."
 )
+
+
+def is_ci_env() -> bool:
+    return os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
 
 
 class ManagedProcess:
@@ -213,28 +218,42 @@ def json_strict_equal(a: Any, b: Any) -> bool:
     return a == b
 
 
-def resolve_lake_binary(probe_cwd: Optional[Path] = None) -> Optional[str]:
+def resolve_runtime_binary(
+    name: str,
+    probe_cwd: Optional[Path] = None,
+    probe_args: Optional[List[str]] = None,
+) -> Optional[str]:
     home = Path.home()
     asdf_dir = Path(os.environ.get("ASDF_DATA_DIR", str(home / ".asdf")))
     candidates: List[Path] = []
-    which_lake = shutil.which("lake")
-    if which_lake:
-        candidates.append(Path(which_lake))
+    which_bin = shutil.which(name)
+    if which_bin:
+        candidates.append(Path(which_bin))
+    if name in {"lake", "lean"}:
+        candidates.append(home / ".elan" / "bin" / name)
     candidates.extend(
         [
-            home / ".elan" / "bin" / "lake",
-            Path("/opt/homebrew/bin/lake"),
-            Path("/usr/local/bin/lake"),
-            asdf_dir / "shims" / "lake",
-            home / ".local" / "share" / "mise" / "shims" / "lake",
+            Path(f"/opt/homebrew/bin/{name}"),
+            Path(f"/usr/local/bin/{name}"),
+            asdf_dir / "shims" / name,
+            home / ".local" / "share" / "mise" / "shims" / name,
         ]
     )
+    if name == "node":
+        candidates.append(home / ".volta" / "bin" / "node")
+
     cwd_arg = str(probe_cwd) if probe_cwd and probe_cwd.exists() else None
+    seen: Set[Path] = set()
     for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
         if candidate.exists() and os.access(candidate, os.X_OK):
+            if not probe_args:
+                return str(candidate)
             try:
                 res = subprocess.run(
-                    [str(candidate), "--version"],
+                    [str(candidate), *probe_args],
                     cwd=cwd_arg,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -248,17 +267,12 @@ def resolve_lake_binary(probe_cwd: Optional[Path] = None) -> Optional[str]:
     return None
 
 
+def resolve_lake_binary(probe_cwd: Optional[Path] = None) -> Optional[str]:
+    return resolve_runtime_binary("lake", probe_cwd=probe_cwd, probe_args=["--version"])
+
+
 def detect_lean_toolchain() -> str:
-    lean_bin = shutil.which("lean")
-    if not lean_bin:
-        for p in [
-            Path.home() / ".elan" / "bin" / "lean",
-            Path("/opt/homebrew/bin/lean"),
-            Path.home() / ".asdf" / "shims" / "lean",
-        ]:
-            if p.exists():
-                lean_bin = str(p)
-                break
+    lean_bin = resolve_runtime_binary("lean")
     if lean_bin:
         try:
             res = subprocess.run(
@@ -269,9 +283,16 @@ def detect_lean_toolchain() -> str:
                 timeout=10,
             )
             if res.returncode == 0:
-                m = re.search(r"version\s+(\d+\.\d+\.\d+(?:-rc\d+)?)", res.stdout)
+                m = re.search(r"version\s+(\d+)\.(\d+)\.(\d+(?:-rc\d+)?)", res.stdout)
                 if m:
-                    return f"leanprover/lean4:v{m.group(1)}"
+                    major, minor, patch = int(m.group(1)), int(m.group(2)), m.group(3)
+                    if (major, minor) < (4, 22):
+                        print(
+                            f"[WARN] Detected Lean {major}.{minor}.{patch}; LDD is tested on Lean >= 4.22 (e.g. 4.36.0) "
+                            "and older versions may lack `grind` or recent metaprogramming APIs.",
+                            file=sys.stderr,
+                        )
+                    return f"leanprover/lean4:v{major}.{minor}.{patch}"
         except (OSError, subprocess.SubprocessError):
             pass
     return "leanprover/lean4:v4.36.0"
@@ -507,14 +528,18 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def run_lake_build(formal_dir: Path, lake_bin: str) -> Tuple[int, str]:
-    res = subprocess.run(
-        [lake_bin, "build"],
-        cwd=str(formal_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    return res.returncode, res.stdout
+    try:
+        res = subprocess.run(
+            [lake_bin, "build"],
+            cwd=str(formal_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=LEAN_BOOT_TIMEOUT_S,
+        )
+        return res.returncode, res.stdout
+    except subprocess.TimeoutExpired:
+        return 1, f"`lake build` timed out after {LEAN_BOOT_TIMEOUT_S:g}s."
 
 
 def run_kernel_audit(
@@ -529,13 +554,26 @@ def run_kernel_audit(
     if b_rc != 0:
         return b_rc, None, f"`lake build` failed:\n{b_out}"
 
-    audit_res = subprocess.run(
-        [lake_bin, "env", "lean", "--run", str(AUDIT_SCRIPT), "--", *modules],
-        cwd=str(formal_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    bound_fns = list(
+        dict.fromkeys([b["lean"] for b in (cfg.get("bindings") or []) if b.get("lean")] + list(extra_fns or []))
     )
+    audit_cmd = [lake_bin, "env", "lean", "--run", str(AUDIT_SCRIPT), "--"]
+    if bound_fns:
+        audit_cmd.extend(["--bindings", ",".join(bound_fns)])
+    audit_cmd.extend(modules)
+
+    try:
+        audit_res = subprocess.run(
+            audit_cmd,
+            cwd=str(formal_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=LEAN_BOOT_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return 1, None, f"ldd-audit timed out after {LEAN_BOOT_TIMEOUT_S:g}s."
+
     raw_out = audit_res.stdout.strip()
     if not raw_out:
         return 1, None, f"ldd-audit produced no output. stderr:\n{audit_res.stderr}"
@@ -545,47 +583,89 @@ def run_kernel_audit(
         report = json.loads(last_line)
     except json.JSONDecodeError as exc:
         return 1, None, f"Could not parse ldd-audit JSON ({exc}):\n{raw_out}\n{audit_res.stderr}"
+    for thm in report.get("theorems", []):
+        canon = thm.pop("exprCanonical", None)
+        if isinstance(canon, str):
+            thm["exprHash"] = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
     return audit_res.returncode, report, audit_res.stderr
 
 
 def check_or_update_lock(
-    cwd: Path, cfg: Dict[str, Any], report: Dict[str, Any], update_lock: bool
-) -> Tuple[bool, List[str]]:
+    cwd: Path, cfg: Dict[str, Any], report: Dict[str, Any], update_lock: bool, auto_create: bool = False
+) -> Tuple[bool, List[str], Optional[str]]:
     lock_rel = cfg.get("lockFile", "formal/theorems.lock.json")
     lock_path = cwd / lock_rel
-    current_map = {t["name"]: t["type"] for t in report.get("theorems", [])}
+    current_theorems = report.get("theorems", [])
+    current_by_name = {t["name"]: t for t in current_theorems}
 
     if update_lock:
         if not report.get("ok"):
-            return False, ["Refusing to update theorem lockfile: kernel audit failed (fix violations first)."]
+            return False, ["Refusing to update theorem lockfile: kernel audit failed (fix violations first)."], None
         lock_doc = {
             "schemaVersion": 1,
             "modules": report.get("modules", []),
-            "theorems": report.get("theorems", []),
+            "theorems": current_theorems,
         }
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")
-        return True, []
+        return True, [], "updated"
 
     if not lock_path.exists():
-        return True, []
+        if auto_create and report.get("ok") and not is_ci_env():
+            lock_doc = {
+                "schemaVersion": 1,
+                "modules": report.get("modules", []),
+                "theorems": current_theorems,
+            }
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")
+            return True, [], "created"
+        return True, [], None
 
     try:
         lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        return False, [f"Invalid JSON in {lock_path}: {exc}"]
+        return False, [f"Invalid JSON in {lock_path}: {exc}"], None
 
     diffs: List[str] = []
+    locked_names: Set[str] = set()
     for entry in lock_doc.get("theorems", []):
         name = entry.get("name")
+        if not name:
+            continue
+        locked_names.add(name)
         old_type = entry.get("type")
-        if name not in current_map:
+        old_hash = entry.get("exprHash")
+        if name not in current_by_name:
             diffs.append(f"Locked theorem removed or renamed: {name}")
-        elif current_map[name] != old_type:
+            continue
+        cur = current_by_name[name]
+        if cur.get("type") != old_type:
             diffs.append(
-                f"Locked theorem signature changed: {name}\n  expected: {old_type}\n  actual:   {current_map[name]}"
+                f"Locked theorem signature changed: {name}\n  expected: {old_type}\n  actual:   {cur.get('type')}"
             )
-    return len(diffs) == 0, diffs
+        elif old_hash and cur.get("exprHash") and cur["exprHash"] != old_hash:
+            diffs.append(
+                f"Locked theorem elaborated expression changed: {name}\n"
+                f"  expected hash: {old_hash}\n  actual hash:   {cur['exprHash']}"
+            )
+    if diffs:
+        return False, diffs, None
+
+    if auto_create and report.get("ok") and not is_ci_env():
+        new_thms = [t for t in current_theorems if t["name"] not in locked_names]
+        if new_thms:
+            merged_thms = sorted(list(lock_doc.get("theorems", [])) + new_thms, key=lambda t: t.get("name", ""))
+            merged_mods = sorted(set(lock_doc.get("modules", [])) | set(report.get("modules", [])))
+            updated_doc = {
+                "schemaVersion": lock_doc.get("schemaVersion", 1),
+                "modules": merged_mods,
+                "theorems": merged_thms,
+            }
+            lock_path.write_text(json.dumps(updated_doc, indent=2) + "\n", encoding="utf-8")
+            return True, [], f"appended {len(new_thms)}"
+
+    return True, [], None
 
 
 def run_audit_and_lock(
@@ -596,12 +676,15 @@ def run_audit_and_lock(
     quiet: bool = False,
     extra_fns: Optional[List[str]] = None,
     audit_out: Optional[Dict[str, Any]] = None,
+    auto_create_lock: bool = False,
 ) -> int:
     rc, report, stderr = run_kernel_audit(cwd, cfg, lake_bin, extra_fns=extra_fns)
     if report is None:
         return fail(stderr)
 
-    lock_ok, lock_diffs = check_or_update_lock(cwd, cfg, report, update_lock=update_lock)
+    lock_ok, lock_diffs, lock_action = check_or_update_lock(
+        cwd, cfg, report, update_lock=update_lock, auto_create=auto_create_lock
+    )
     overall_ok = bool(report.get("ok")) and lock_ok
 
     if not quiet:
@@ -626,9 +709,16 @@ def run_audit_and_lock(
                 "lockChecked": (cwd / lock_rel).exists(),
             }
         )
-    if update_lock and report.get("ok"):
+    if lock_action == "updated":
         if not quiet:
             print(f"Updated theorem lockfile: {lock_rel}")
+    elif lock_action == "created":
+        if not quiet:
+            print(f"Created theorem lockfile: {lock_rel}")
+    elif lock_action and lock_action.startswith("appended "):
+        if not quiet:
+            n_added = lock_action.split(" ", 1)[1]
+            print(f"Appended {n_added} new theorem(s) to theorem lockfile: {lock_rel}")
     elif update_lock:
         for d in lock_diffs:
             print(f"  {d}", file=sys.stderr)
@@ -652,24 +742,28 @@ def reflect_bindings(
     if not modules or not fns:
         return None, "No Lean functions to reflect. Pass --fn <Module.fn> or add bindings in ldd.json."
 
-    res = subprocess.run(
-        [
-            lake_bin,
-            "env",
-            "lean",
-            "--run",
-            str(REFLECT_SCRIPT),
-            "--",
-            "--modules",
-            ",".join(modules),
-            "--fns",
-            ",".join(fns),
-        ],
-        cwd=str(formal_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    try:
+        res = subprocess.run(
+            [
+                lake_bin,
+                "env",
+                "lean",
+                "--run",
+                str(REFLECT_SCRIPT),
+                "--",
+                "--modules",
+                ",".join(modules),
+                "--fns",
+                ",".join(fns),
+            ],
+            cwd=str(formal_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=LEAN_BOOT_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"ldd-reflect timed out after {LEAN_BOOT_TIMEOUT_S:g}s."
     if res.returncode != 0 or not res.stdout.strip():
         return None, f"ldd-reflect failed:\n{res.stderr}\n{res.stdout}"
     try:
@@ -679,7 +773,39 @@ def reflect_bindings(
 
 
 def safe_ident(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_]", "_", name)
+    out: List[str] = []
+    for ch in name:
+        if ch == "_":
+            out.append("_u_")
+        elif ch == ".":
+            out.append("_d_")
+        elif ch.isalnum():
+            out.append(ch)
+        else:
+            out.append(f"_x{ord(ch):x}_")
+    return "".join(out)
+
+
+def json_field_key(lean_field: str) -> str:
+    if len(lean_field) >= 2 and lean_field.startswith("«") and lean_field.endswith("»"):
+        return lean_field[1:-1]
+    return lean_field
+
+
+LEAN_KEYWORDS = {
+    "match", "with", "do", "let", "in", "if", "then", "else", "fun", "for", "return",
+    "where", "def", "theorem", "structure", "inductive", "class", "instance", "namespace",
+    "section", "end", "open", "import", "variable", "universe", "by", "have", "show",
+    "from", "at", "type", "Type", "Prop", "Sort", "true", "false", "mut", "try", "catch",
+}
+
+
+def lean_field_ref(lean_field: str) -> str:
+    if len(lean_field) >= 2 and lean_field.startswith("«") and lean_field.endswith("»"):
+        return lean_field
+    if lean_field in LEAN_KEYWORDS or not re.match(r"^[A-Za-z_][A-Za-z0-9_']*$", lean_field):
+        return f"«{lean_field}»"
+    return lean_field
 
 
 def collect_named_types(schema: Dict[str, Any], seen: Set[str], out: List[Dict[str, Any]]) -> None:
@@ -763,40 +889,47 @@ def generate_lean_runner(reflection: Dict[str, Any], out_path: Path) -> None:
             lines.append(f"private def decode_{ident} (j : Json) : Except String {sname} := do")
             lines.append("  match j with")
             for c in t["ctors"]:
-                lines.append(f'  | .str "{c}" => return .{c}')
+                c_json = json.dumps(json_field_key(c))
+                lines.append(f"  | .str {c_json} => return .{c}")
             lines.append(f'  | other => throw s!"Invalid {sname}: {{other.compress}}"')
             lines.append("")
             lines.append(f"private def encode_{ident} (x : {sname}) : Json := match x with")
             for c in t["ctors"]:
-                lines.append(f'  | .{c} => Json.str "{c}"')
+                c_json = json.dumps(json_field_key(c))
+                lines.append(f"  | .{c} => Json.str {c_json}")
             lines.append("")
         elif t["kind"] == "struct":
             field_names = [f["name"] for f in t["fields"]]
-            allowed_lit = "[" + ", ".join(f'"{fn}"' for fn in field_names) + "]"
+            field_keys = [json_field_key(fn) for fn in field_names]
+            allowed_lit = "[" + ", ".join(json.dumps(k) for k in field_keys) + "]"
             lines.append(f"private def decode_{ident} (j : Json) : Except String {sname} := do")
             lines.append("  let obj ← j.getObj?")
             lines.append(f"  let allowed : List String := {allowed_lit}")
             lines.append("  for (k, _) in obj.toArray do")
             lines.append("    if !allowed.contains k then")
             lines.append('      throw s!"Unknown JSON field \'{k}\'"')
-            for f in t["fields"]:
+            for idx, f in enumerate(t["fields"]):
                 fn = f["name"]
+                fk = json_field_key(fn)
+                fk_lit = json.dumps(fk)
                 ft = f["type"]
                 if ft["kind"] == "option":
                     dec = lean_decode_expr(ft, "rawVal")
-                    lines.append(f'  let f_{fn} ← match obj.get? "{fn}" with')
+                    lines.append(f"  let f{idx} ← match obj.get? {fk_lit} with")
                     lines.append("    | none => pure none")
                     lines.append(f"    | some rawVal => {dec}")
                 else:
                     dec = lean_decode_expr(ft, "rawVal")
-                    lines.append(f'  let f_{fn} ← match obj.get? "{fn}" with')
-                    lines.append(f'    | none => throw "Missing required field \'{fn}\'"')
+                    lines.append(f"  let f{idx} ← match obj.get? {fk_lit} with")
+                    lines.append(f'    | none => throw "Missing required field \'{fk}\'"')
                     lines.append(f"    | some rawVal => {dec}")
-            struct_assigns = ", ".join(f"{fn} := f_{fn}" for fn in field_names)
+            struct_assigns = ", ".join(f"{lean_field_ref(fn)} := f{idx}" for idx, fn in enumerate(field_names))
             lines.append(f"  return {{ {struct_assigns} }}")
             lines.append("")
             field_pairs = ", ".join(
-                f'("{fn}", {lean_encode_expr(f["type"], f"x.{fn}")})' for f in t["fields"] for fn in [f["name"]]
+                f'({json.dumps(json_field_key(fn))}, {lean_encode_expr(f["type"], f"x.{lean_field_ref(fn)}")})'
+                for f in t["fields"]
+                for fn in [f["name"]]
             )
             lines.append(f"private def encode_{ident} (x : {sname}) : Json :=")
             lines.append(f"  Json.mkObj [{field_pairs}]")
@@ -887,6 +1020,35 @@ def build_string_pool(string_literals: List[str]) -> Tuple[List[str], List[str]]
     return exact, variants
 
 
+def combine_boundary_tuples(per_slot: List[List[Any]]) -> List[List[Any]]:
+    """Combine per-field/per-param boundary choices without diagonal aliasing on small domains."""
+    if not per_slot:
+        return []
+    safe_slots = [choices if choices else [None] for choices in per_slot]
+    max_len = max((len(c) for c in safe_slots), default=1)
+    small_indices = [k for k, c in enumerate(safe_slots) if len(c) <= 4]
+    small_prod = math.prod(max(1, len(safe_slots[k])) for k in small_indices) if small_indices else 1
+    total = min(12, max(max_len, small_prod))
+
+    strides: Dict[int, int] = {}
+    stride = 1
+    for k in small_indices:
+        if stride < total:
+            strides[k] = stride
+            stride *= max(1, len(safe_slots[k]))
+
+    out: List[List[Any]] = []
+    for idx in range(total):
+        row: List[Any] = []
+        for k, choices in enumerate(safe_slots):
+            if k in strides:
+                row.append(choices[(idx // strides[k]) % len(choices)])
+            else:
+                row.append(choices[(idx + k) % len(choices)])
+        out.append(row)
+    return out
+
+
 def boundary_values_for_type(
     schema: Dict[str, Any],
     int_pool: List[int],
@@ -908,18 +1070,18 @@ def boundary_values_for_type(
         return [None] + boundary_values_for_type(schema["inner"], int_pool, nat_pool, exact_strings)[:4]
     if kind == "list":
         inner_vals = boundary_values_for_type(schema["inner"], int_pool, nat_pool, exact_strings)
+        if not inner_vals:
+            return [[]]
         return [[], [inner_vals[0]], inner_vals[:2]]
     if kind == "struct":
         fields = schema["fields"]
+        if not fields:
+            return [{}]
         per_field = [boundary_values_for_type(f["type"], int_pool, nat_pool, exact_strings) for f in fields]
-        max_len = max((len(v) for v in per_field), default=1)
-        out = []
-        for idx in range(max_len):
-            obj = {}
-            for f, choices in zip(fields, per_field):
-                obj[f["name"]] = choices[idx % len(choices)]
-            out.append(obj)
-        return out
+        return [
+            {f["name"]: val for f, val in zip(fields, combo)}
+            for combo in combine_boundary_tuples(per_field)
+        ]
     return [None]
 
 
@@ -1235,9 +1397,7 @@ def generate_cases_for_fn(fn_schema: Dict[str, Any], count: int, seed: int) -> L
     cases: List[List[Any]] = []
     if params:
         per_param = [boundary_values_for_type(p["type"], int_pool, nat_pool, exact_strings) for p in params]
-        max_b = max(len(x) for x in per_param)
-        for i in range(min(max_b, count)):
-            cases.append([choices[i % len(choices)] for choices in per_param])
+        cases.extend(combine_boundary_tuples(per_param)[:count])
 
     while len(cases) < count:
         li, ln, ls = make_case_pools(rng, int_pool, nat_pool, exact_strings, string_pool)
@@ -1499,16 +1659,12 @@ def spawn_host(cwd: Path, cfg: Dict[str, Any], lang: str, bindings_path: Path) -
             return mp, ""
 
         if lang == "typescript":
-            node_bin = shutil.which("node")
-            if not node_bin:
-                asdf_node = Path.home() / ".asdf" / "shims" / "node"
-                if asdf_node.exists() and os.access(asdf_node, os.X_OK):
-                    node_bin = str(asdf_node)
+            node_bin = resolve_runtime_binary("node")
             if not node_bin:
                 return None, "`node` binary not found in PATH (Node >= 22.18 is required for the TypeScript host)."
             cmd = [node_bin, str(HOST_TS_SCRIPT), str(bindings_path)]
         elif lang == "elixir":
-            mix_bin = shutil.which("mix")
+            mix_bin = resolve_runtime_binary("mix")
             if not mix_bin:
                 return None, "`mix` binary not found in PATH."
             cmd = [mix_bin, "run", "--no-start", str(HOST_ELIXIR_SCRIPT), "--", str(bindings_path)]
@@ -1555,7 +1711,9 @@ def extract_executable_spans(source: str, suffix: str) -> List[Tuple[int, int, i
     line_no = 1
     in_block_comment = False
     in_heredoc = False
+    in_template = False
     heredoc_delim = ""
+    is_js_ts = suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs"}
 
     while i < n:
         line_start = i
@@ -1580,6 +1738,21 @@ def extract_executable_spans(source: str, suffix: str) -> List[Tuple[int, int, i
                 continue
             j = line_start + end_hd + len(heredoc_delim)
             in_heredoc = False
+        elif in_template:
+            j = line_start
+            while j < line_end:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] == "`":
+                    j += 1
+                    in_template = False
+                    break
+                j += 1
+            if in_template:
+                i = line_end + 1 if nl != -1 else n
+                line_no += 1
+                continue
         else:
             j = line_start
 
@@ -1636,14 +1809,18 @@ def extract_executable_spans(source: str, suffix: str) -> List[Tuple[int, int, i
                     cur_span_start = None
                 quote = ch
                 j += 1
+                closed = False
                 while j < line_end:
                     if source[j] == "\\":
                         j += 2
                         continue
                     if source[j] == quote:
                         j += 1
+                        closed = True
                         break
                     j += 1
+                if quote == "`" and is_js_ts and not closed:
+                    in_template = True
                 continue
 
             if cur_span_start is None:
@@ -1694,7 +1871,7 @@ def bound_fn_line_set(source: str, fn_names: Set[str]) -> Set[int]:
     for idx, line in enumerate(lines, start=1):
         if any(p.search(line) for p in fn_pats):
             in_target = True
-            remaining = 45
+            remaining = 200
         elif in_target and re.match(r"^(?:export\s+(?:const|function|async\s+function)|def\s+|defp\s+)", line):
             in_target = False
         if in_target:
@@ -1925,86 +2102,101 @@ def _run_mutation_check(
         total_mutants += len(mutants)
 
         rel_src = str(src_path.relative_to(cwd)) if src_path.is_relative_to(cwd) else str(src_path)
+        if lang == "typescript":
+            for stale in src_path.parent.glob(".ldd_mutant_*"):
+                try:
+                    if stale.is_file():
+                        stale.unlink()
+                except OSError:
+                    pass
+        orig_stat = src_path.stat() if lang == "custom" else None
         host_dirty = False
-        for m_idx, mutant in enumerate(mutants, start=1):
-            tmp_mutant_path: Optional[Path] = None
-            outcome = "error"
-            detail = ""
-            try:
-                if persistent:
-                    host = host_holder.get("host")
-                    if host is None or not host.alive():
-                        spawn_err = restart_host()
-                        if spawn_err:
-                            return fail(f"Could not restart host runner during --mutate: {spawn_err}")
-                        host = host_holder["host"]
-                    assert host is not None
-                    if lang == "typescript":
-                        tmp_mutant_path = src_path.parent / f".ldd_mutant_{os.getpid()}_{m_idx}{src_path.suffix}"
-                        tmp_mutant_path.write_text(mutant["source"], encoding="utf-8")
-                        load_req = {"cmd": "load_mutant", "origPath": str(src_path), "mutantPath": str(tmp_mutant_path)}
-                    else:
-                        fd, tmp_ex = tempfile.mkstemp(prefix="ldd_mutant_", suffix=".ex")
-                        os.close(fd)
-                        tmp_mutant_path = Path(tmp_ex)
-                        tmp_mutant_path.write_text(mutant["source"], encoding="utf-8")
-                        load_req = {"cmd": "load_mutant", "mutantPath": str(tmp_mutant_path)}
-
-                    host_dirty = True
-                    send_err = host.send(json.dumps(load_req))
-                    if send_err:
-                        outcome, detail = "error", f"load_mutant: {send_err}: {host.stderr_tail().strip()}"
-                        restart_host()
-                    else:
-                        wait_s = boot_timeout if host_fresh else load_timeout
-                        host_fresh = False
-                        load_resp, load_status, load_err = read_json_response(
-                            host, wait_s, f"load_mutant {rel_src}:{mutant['line']}"
-                        )
-                        if load_resp is None:
-                            outcome, detail = "error", f"load_mutant: {load_err.strip()}"
-                            restart_host()
-                        elif not load_resp.get("ok"):
-                            outcome, detail = "error", f"mutant failed to load: {load_resp.get('error', '')}".strip()
+        try:
+            for m_idx, mutant in enumerate(mutants, start=1):
+                tmp_mutant_path: Optional[Path] = None
+                outcome = "error"
+                detail = ""
+                try:
+                    if persistent:
+                        host = host_holder.get("host")
+                        if host is None or not host.alive():
+                            spawn_err = restart_host()
+                            if spawn_err:
+                                return fail(f"Could not restart host runner during --mutate: {spawn_err}")
+                            host = host_holder["host"]
+                        assert host is not None
+                        if lang == "typescript":
+                            tmp_mutant_path = src_path.parent / f".ldd_mutant_{os.getpid()}_{m_idx}{src_path.suffix}"
+                            tmp_mutant_path.write_text(mutant["source"], encoding="utf-8")
+                            load_req = {"cmd": "load_mutant", "origPath": str(src_path), "mutantPath": str(tmp_mutant_path)}
                         else:
-                            outcome, detail = eval_mutant_cases(
-                                host, file_bindings, baseline_cases, eval_timeout, eval_timeout
-                            )
-                            if outcome in {"timeout", "error"}:
-                                # A fresh worker has the original code loaded, so no restore is needed.
-                                if restart_host() is None:
-                                    host_dirty = False
-                else:
-                    # custom hostCommand with explicit "source": mutate in place, restore in finally.
-                    src_path.write_text(mutant["source"], encoding="utf-8")
-                    custom_host, custom_err = spawn_host(cwd, cfg, lang, bindings_path)
-                    if custom_host is None:
-                        outcome, detail = "error", custom_err
-                    else:
-                        try:
-                            outcome, detail = eval_mutant_cases(
-                                custom_host, file_bindings, baseline_cases, eval_timeout, boot_timeout
-                            )
-                        finally:
-                            custom_host.close(timeout=5)
-                            src_path.write_text(orig_source, encoding="utf-8")
+                            fd, tmp_ex = tempfile.mkstemp(prefix="ldd_mutant_", suffix=".ex")
+                            os.close(fd)
+                            tmp_mutant_path = Path(tmp_ex)
+                            tmp_mutant_path.write_text(mutant["source"], encoding="utf-8")
+                            load_req = {"cmd": "load_mutant", "mutantPath": str(tmp_mutant_path)}
 
-                if outcome == "error":
-                    compile_errors += 1
-                    print(f"  [ERROR]    {rel_src}:{mutant['line']} ({mutant['desc']}): {detail}")
-                else:
-                    tested += 1
-                    if outcome in {"killed", "timeout"}:
-                        killed += 1
-                        print(f"  [KILLED]   {rel_src}:{mutant['line']} ({mutant['desc']}) via {detail}")
+                        host_dirty = True
+                        send_err = host.send(json.dumps(load_req))
+                        if send_err:
+                            outcome, detail = "error", f"load_mutant: {send_err}: {host.stderr_tail().strip()}"
+                            restart_host()
+                        else:
+                            wait_s = boot_timeout if host_fresh else load_timeout
+                            host_fresh = False
+                            load_resp, load_status, load_err = read_json_response(
+                                host, wait_s, f"load_mutant {rel_src}:{mutant['line']}"
+                            )
+                            if load_resp is None:
+                                outcome, detail = "error", f"load_mutant: {load_err.strip()}"
+                                restart_host()
+                            elif not load_resp.get("ok"):
+                                outcome, detail = "error", f"mutant failed to load: {load_resp.get('error', '')}".strip()
+                            else:
+                                outcome, detail = eval_mutant_cases(
+                                    host, file_bindings, baseline_cases, eval_timeout, eval_timeout
+                                )
+                                if outcome in {"timeout", "error"}:
+                                    # A fresh worker has the original code loaded, so no restore is needed.
+                                    if restart_host() is None:
+                                        host_dirty = False
                     else:
-                        survived += 1
-                        print(f"  [SURVIVED] {rel_src}:{mutant['line']} ({mutant['desc']}): {mutant['snippet']}")
-            finally:
-                if tmp_mutant_path and tmp_mutant_path.exists():
-                    tmp_mutant_path.unlink()
-                if lang == "custom" and src_path.read_text(encoding="utf-8") != orig_source:
-                    src_path.write_text(orig_source, encoding="utf-8")
+                        # custom hostCommand with explicit "source": mutate in place, restore in finally.
+                        src_path.write_text(mutant["source"], encoding="utf-8")
+                        custom_host, custom_err = spawn_host(cwd, cfg, lang, bindings_path)
+                        if custom_host is None:
+                            outcome, detail = "error", custom_err
+                        else:
+                            try:
+                                outcome, detail = eval_mutant_cases(
+                                    custom_host, file_bindings, baseline_cases, eval_timeout, boot_timeout
+                                )
+                            finally:
+                                custom_host.close(timeout=5)
+                                src_path.write_text(orig_source, encoding="utf-8")
+
+                    if outcome == "error":
+                        compile_errors += 1
+                        print(f"  [ERROR]    {rel_src}:{mutant['line']} ({mutant['desc']}): {detail}")
+                    else:
+                        tested += 1
+                        if outcome in {"killed", "timeout"}:
+                            killed += 1
+                            print(f"  [KILLED]   {rel_src}:{mutant['line']} ({mutant['desc']}) via {detail}")
+                        else:
+                            survived += 1
+                            print(f"  [SURVIVED] {rel_src}:{mutant['line']} ({mutant['desc']}): {mutant['snippet']}")
+                finally:
+                    if tmp_mutant_path and tmp_mutant_path.exists():
+                        tmp_mutant_path.unlink()
+                    if lang == "custom" and src_path.read_text(encoding="utf-8") != orig_source:
+                        src_path.write_text(orig_source, encoding="utf-8")
+        finally:
+            if orig_stat is not None:
+                try:
+                    os.utime(src_path, (orig_stat.st_atime, orig_stat.st_mtime))
+                except OSError:
+                    pass
 
         if persistent and host_dirty:
             host = host_holder.get("host")
@@ -2059,8 +2251,9 @@ def format_pr_markdown(
         lines.append("- **Lean Kernel Audit:** SKIPPED (`--skip-audit`)")
     else:
         mods = ", ".join(audit_info.get("modules", []))
+        lock_note = "; lockfile PASS" if audit_info.get("lockChecked") else "; lockfile not present"
         lines.append(
-            f"- **Lean Kernel Audit:** PASS ({audit_info.get('theoremCount', 0)} theorems across {mods}; kernel-replayed)"
+            f"- **Lean Kernel Audit:** PASS ({audit_info.get('theoremCount', 0)} theorems across {mods}; kernel-replayed{lock_note})"
         )
 
     total_evals = sum(s["cases"] for s in fn_summaries)
@@ -2145,9 +2338,7 @@ def run_auto_fuzz_verify(
             boundary_cases: List[List[Any]] = []
             if params:
                 per_param = [boundary_values_for_type(p["type"], int_pool, nat_pool, exact_strings) for p in params]
-                max_b = max(len(x) for x in per_param)
-                for i in range(max_b):
-                    boundary_cases.append([choices[i % len(choices)] for choices in per_param])
+                boundary_cases = combine_boundary_tuples(per_param)
 
             initial_cases = (seed_cases + boundary_cases)[: args.cases]
             explore_end = max(len(initial_cases), min(args.cases, max(64, args.cases // 4)))
@@ -2363,6 +2554,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if err or cfg is None:
         return fail(err or "Failed to load ldd.json")
 
+    if is_ci_env():
+        if args.skip_audit:
+            return fail("`--skip-audit` is forbidden when CI is set.")
+        if args.update_lock:
+            return fail("`--update-lock` is forbidden when CI is set.")
+        if args.case is not None:
+            return fail("`--case` single-case replay is forbidden when CI is set.")
+        if args.cases < 2000:
+            return fail(f"`--cases {args.cases}` is below the required minimum (2000) when CI is set.")
+
     sync_ok, sync_msg = check_toolchain_sync(cwd, cfg)
     if not sync_ok:
         return fail(f"Toolchain sync failed: {sync_msg}")
@@ -2376,7 +2577,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if not args.skip_audit:
         audit_info = {}
         audit_rc = run_audit_and_lock(
-            cwd, cfg, lake_bin, update_lock=args.update_lock, quiet=False, audit_out=audit_info
+            cwd,
+            cfg,
+            lake_bin,
+            update_lock=args.update_lock,
+            quiet=False,
+            audit_out=audit_info,
+            auto_create_lock=True,
         )
         if audit_rc != 0:
             return audit_rc

@@ -14,19 +14,22 @@ AUDIT_SCRIPT = REPO_ROOT / "scripts" / "ldd-audit.lean"
 FIXTURES_DIR = REPO_ROOT / "tests" / "lean_audit_fixtures"
 
 
-def test_env():
+def test_env(extra_env=None):
     env = dict(os.environ)
+    env.pop("CI", None)
     if (Path.home() / ".asdf" / "shims").exists():
         env.setdefault("ASDF_LEAN4_VERSION", "4.36.0")
         env.setdefault("ASDF_NODEJS_VERSION", "23.9.0")
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
-def run_cmd(cmd, cwd, check=False):
+def run_cmd(cmd, cwd, check=False, extra_env=None):
     return subprocess.run(
         cmd,
         cwd=str(cwd),
-        env=test_env(),
+        env=test_env(extra_env=extra_env),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -66,11 +69,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.6.1", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.7.0", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.6.1", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.7.0", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -283,7 +286,12 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIn("[KILLED]", res_verify.stdout)
             self.assertIn("### LDD Verification Summary", res_verify.stdout)
             self.assertIn("- **Lean Kernel Audit:** PASS", res_verify.stdout)
+            self.assertIn("lockfile PASS", res_verify.stdout)
             self.assertIn("- **Mutation Check:**", res_verify.stdout)
+            lock_path = proj / "formal" / "theorems.lock.json"
+            self.assertTrue(lock_path.exists(), "First clean `ldd verify` should auto-create theorems.lock.json")
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+            self.assertTrue(all("exprHash" in t for t in lock_data.get("theorems", [])))
             self.assertIn(
                 "| `AcmeBilling.DiscountPolicy.evaluateDiscount` → `src/discount_policy.ts#evaluateDiscount` | 300 |",
                 res_verify.stdout,
@@ -300,7 +308,24 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIn("[WARN] Lean spec changed since last", res_drift.stdout)
             spec_path.write_text(spec_src, encoding="utf-8")
 
-            # 4. Opt-in lockfile via `ldd verify --update-lock`
+            # Appending a brand-new theorem auto-appends to theorems.lock.json without --update-lock
+            spec_with_new_thm = spec_src.replace(
+                "end AcmeBilling.DiscountPolicy",
+                "theorem extra_applied_nonneg (input : DiscountInput) :\n"
+                "    0 ≤ (evaluateDiscount input).appliedPercent := by\n"
+                "  unfold evaluateDiscount clampPercent; grind\n\n"
+                "end AcmeBilling.DiscountPolicy",
+            )
+            spec_path.write_text(spec_with_new_thm, encoding="utf-8")
+            res_append = run_cmd([str(LDD_BIN), "verify", "--cases", "50"], cwd=proj)
+            self.assertEqual(res_append.returncode, 0, res_append.stderr + res_append.stdout)
+            self.assertIn("Appended 1 new theorem(s)", res_append.stdout)
+            appended_lock = json.loads((proj / "formal" / "theorems.lock.json").read_text(encoding="utf-8"))
+            appended_names = {t["name"] for t in appended_lock.get("theorems", [])}
+            self.assertIn("AcmeBilling.DiscountPolicy.extra_applied_nonneg", appended_names)
+            spec_path.write_text(spec_src, encoding="utf-8")
+
+            # 4. Explicit lockfile update via `ldd verify --update-lock`
             res_lock = run_cmd([str(LDD_BIN), "verify", "--cases", "50", "--update-lock"], cwd=proj)
             self.assertEqual(res_lock.returncode, 0, res_lock.stderr + res_lock.stdout)
             self.assertTrue((proj / "formal" / "theorems.lock.json").exists())
@@ -990,6 +1015,185 @@ class TestLddPlugin(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertEqual(json.loads(res.stdout)[0]["output"], 5)
+
+    def test_bin_ldd_works_via_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            abs_link = bin_dir / "ldd-abs"
+            abs_link.symlink_to(LDD_BIN)
+            res_abs = run_cmd([str(abs_link), "--help"], cwd=Path(tmp))
+            self.assertEqual(res_abs.returncode, 0, res_abs.stderr + res_abs.stdout)
+            self.assertIn("Lean-Driven Development", res_abs.stdout)
+
+            rel_link = bin_dir / "ldd-rel"
+            rel_link.symlink_to(os.path.relpath(LDD_BIN, bin_dir.resolve()))
+            res_rel = run_cmd([str(rel_link), "--help"], cwd=Path(tmp))
+            self.assertEqual(res_rel.returncode, 0, res_rel.stderr + res_rel.stdout)
+            self.assertIn("Lean-Driven Development", res_rel.stdout)
+
+    def test_ci_env_forbids_shortcuts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "ci_app"
+            proj.mkdir()
+            (proj / "ldd.json").write_text('{"bindings": []}\n', encoding="utf-8")
+            for bad_args, expected_msg in [
+                (["--skip-audit"], "--skip-audit"),
+                (["--update-lock"], "--update-lock"),
+                (["--case", "1"], "--case"),
+                (["--cases", "50"], "--cases 50"),
+            ]:
+                res = run_cmd(
+                    [str(LDD_BIN), "verify", *bad_args],
+                    cwd=proj,
+                    extra_env={"CI": "true"},
+                )
+                self.assertNotEqual(res.returncode, 0, f"{bad_args} must fail when CI=true")
+                self.assertIn(expected_msg, res.stderr)
+
+    def test_per_binding_theorem_coverage_and_expr_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "cov_app"
+            scaffold_formal(
+                proj,
+                "Cov",
+                "ModA",
+                "namespace Cov.ModA\n"
+                "def inc (x : Int) : Int := x + 1\n"
+                "theorem inc_gt (x : Int) : inc x > x := by unfold inc; omega\n"
+                "end Cov.ModA\n",
+            )
+            mod_b = proj / "formal" / "Cov" / "ModB.lean"
+            mod_b.write_text(
+                "namespace Cov.ModB\n"
+                "def dec (x : Int) : Int := x - 1\n"
+                "end Cov.ModB\n",
+                encoding="utf-8",
+            )
+            (proj / "src").mkdir(parents=True)
+            (proj / "src" / "ops.ts").write_text(
+                "export function inc(x) { return x + 1; }\n"
+                "export function dec(x) { return x - 1; }\n",
+                encoding="utf-8",
+            )
+            write_ldd_json(
+                proj,
+                {
+                    "bindings": [
+                        {"lean": "Cov.ModA.inc", "host": "src/ops.ts#inc"},
+                        {"lean": "Cov.ModB.dec", "host": "src/ops.ts#dec"},
+                    ]
+                },
+            )
+
+            # 1. ModB has no theorems -> fails with unproven_binding even though ModA has a theorem
+            res_unproven = run_cmd([str(LDD_BIN), "verify", "--cases", "50"], cwd=proj)
+            self.assertNotEqual(res_unproven.returncode, 0)
+            self.assertIn("unproven_binding", res_unproven.stderr)
+            self.assertIn("Cov.ModB.dec", res_unproven.stderr)
+
+            # 2. Disconnected stdlib theorem in ModB still fails unproven_binding
+            mod_b.write_text(
+                "namespace Cov.ModB\n"
+                "def dec (x : Int) : Int := x - 1\n"
+                "theorem stdlib_only (n : Nat) : n + 0 = n := Nat.add_zero n\n"
+                "end Cov.ModB\n",
+                encoding="utf-8",
+            )
+            res_disconnected = run_cmd([str(LDD_BIN), "verify", "--cases", "50"], cwd=proj)
+            self.assertNotEqual(res_disconnected.returncode, 0)
+            self.assertIn("unproven_binding", res_disconnected.stderr)
+
+            # 3. Real theorem about dec passes and auto-creates lockfile with exprHash
+            mod_b.write_text(
+                "namespace Cov.ModB\n"
+                "def myConst : Int := 1\n"
+                "def dec (x : Int) : Int := x - myConst\n"
+                "theorem dec_lt (x : Int) : dec x < x := by unfold dec myConst; omega\n"
+                "end Cov.ModB\n",
+                encoding="utf-8",
+            )
+            res_ok = run_cmd([str(LDD_BIN), "verify", "--cases", "50"], cwd=proj)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+            lock_data = json.loads((proj / "formal" / "theorems.lock.json").read_text(encoding="utf-8"))
+            by_name = {t["name"]: t for t in lock_data["theorems"]}
+            self.assertIn("exprHash", by_name["Cov.ModB.dec_lt"])
+
+            # 4. Elaborated AST hash catches ambient/expression change even if pretty-printed `type` matches
+            by_name["Cov.ModB.dec_lt"]["exprHash"] = "0" * 32
+            (proj / "formal" / "theorems.lock.json").write_text(
+                json.dumps(lock_data, indent=2) + "\n", encoding="utf-8"
+            )
+            res_hash_mismatch = run_cmd([str(LDD_BIN), "verify", "--cases", "50"], cwd=proj)
+            self.assertNotEqual(res_hash_mismatch.returncode, 0)
+            self.assertIn("elaborated expression changed", res_hash_mismatch.stderr)
+
+    def test_fuzzer_anti_aliasing_template_literals_and_codegen_idents(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("ldd_mod", REPO_ROOT / "scripts" / "ldd.py")
+        ldd_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ldd_mod)
+
+        # 1. Anti-diagonal pairing on 2-Bool struct generates all 4 combinations
+        struct_schema = {
+            "kind": "struct",
+            "name": "Flags",
+            "fields": [
+                {"name": "a", "type": {"kind": "bool"}},
+                {"name": "b", "type": {"kind": "bool"}},
+            ],
+        }
+        combos = {
+            (row["a"], row["b"])
+            for row in ldd_mod.boundary_values_for_type(struct_schema, [0, 1], [0, 1], [])
+        }
+        self.assertEqual(combos, {(False, False), (True, False), (False, True), (True, True)})
+
+        # 2. Multi-line JS/TS backtick template literals are not treated as executable code
+        ts_src = (
+            "export function msg(x: number): string {\n"
+            "  const banner = `hello\n"
+            "  a + b === true && c <= d\n"
+            "  world`;\n"
+            "  if (x > 0) return banner;\n"
+            "  return '';\n"
+            "}\n"
+        )
+        spans_text = "\n".join(s[3] for s in ldd_mod.extract_executable_spans(ts_src, ".ts"))
+        self.assertNotIn("a + b === true", spans_text)
+        self.assertIn("x > 0", spans_text)
+
+        # 3. Collision-free safe_ident & guillemet field codegen
+        self.assertNotEqual(ldd_mod.safe_ident("Foo.Bar"), ldd_mod.safe_ident("Foo_Bar"))
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "guillemet_app"
+            scaffold_formal(
+                proj,
+                "Guil",
+                "Fields",
+                "namespace Guil.Fields\n"
+                "structure Box where\n"
+                "  «match» : Nat\n"
+                "def readMatch (b : Box) : Nat := b.«match»\n"
+                "theorem readMatch_nonneg (b : Box) : 0 ≤ readMatch b := Nat.zero_le _\n"
+                "end Guil.Fields\n",
+            )
+            write_ldd_json(proj, {"bindings": []})
+            res = run_cmd(
+                [
+                    str(LDD_BIN),
+                    "sample",
+                    "--fn",
+                    "Guil.Fields.readMatch",
+                    "--json",
+                    "--input",
+                    json.dumps({"match": 42}),
+                ],
+                cwd=proj,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(json.loads(res.stdout)[0]["output"], 42)
 
 
 if __name__ == "__main__":

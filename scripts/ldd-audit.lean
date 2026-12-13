@@ -137,6 +137,7 @@ structure AuditWarning where
 structure TheoremInfo where
   name : String
   type : String
+  exprCanonical : String
   axioms : Array String
   deriving ToJson
 
@@ -276,7 +277,23 @@ private def trivialReason? (type : Expr) : MetaM (Option String) := do
 
 /-! ## Audit -/
 
-private def auditModules (env : Environment) (stdMods : NameSet) (modNames : Array Name) : CoreM AuditReport := do
+private partial def exprCanonical : Expr → String
+  | .bvar i => s!"#({i})"
+  | .fvar id => s!"f({id.name})"
+  | .mvar id => s!"m({id.name})"
+  | .sort u => s!"s({u})"
+  | .const n us => s!"c({n},{",".intercalate (us.map toString)})"
+  | .app f a => s!"a({exprCanonical f},{exprCanonical a})"
+  | .lam _ t b _ => s!"l({exprCanonical t},{exprCanonical b})"
+  | .forallE _ t b _ => s!"p({exprCanonical t},{exprCanonical b})"
+  | .letE _ t v b _ => s!"e({exprCanonical t},{exprCanonical v},{exprCanonical b})"
+  | .lit (.natVal n) => s!"n({n})"
+  | .lit (.strVal s) => s!"q({s.length}:{s})"
+  | .mdata _ b => exprCanonical b
+  | .proj tn idx s => s!"j({tn},{idx},{exprCanonical s})"
+
+private def auditModules (env : Environment) (stdMods : NameSet) (modNames : Array Name)
+    (boundFns : Array Name := #[]) : CoreM AuditReport := do
   let isStd : Name → Bool := fun m => stdMods.contains m
   let mut rootDecls : Array Name := #[]
   let mut rootSet : NameSet := {}
@@ -415,6 +432,8 @@ private def auditModules (env : Environment) (stdMods : NameSet) (modNames : Arr
     }
 
   let mut thmInfos : Array TheoremInfo := #[]
+  let mut allTheoremCoveredConsts : NameSet := {}
+  let mut provenModules : NameSet := {}
   for (thmName, cinfo) in userTheorems do
     let axs := (axOf.find? thmName).getD {}
     let trivialReason? ← Meta.MetaM.run' (trivialReason? cinfo.type)
@@ -424,12 +443,57 @@ private def auditModules (env : Environment) (stdMods : NameSet) (modNames : Arr
         decl := displayName thmName
         detail := reason
       }
+    else if !isExtGeneratedTheorem env thmName then
+      let typeClosure := collectUserClosure env isStd cinfo.type.getUsedConstants.toList
+      if !typeClosure.isEmpty then
+        for c in typeClosure.toList do
+          allTheoremCoveredConsts := allTheoremCoveredConsts.insert c
+          if let some m := getModuleForDecl env c then
+            if !isStd m then
+              provenModules := provenModules.insert m
+        if let some tm := getModuleForDecl env thmName then
+          if !isStd tm then
+            provenModules := provenModules.insert tm
     let typeFmt ← Meta.MetaM.run' (Meta.ppExpr cinfo.type)
     thmInfos := thmInfos.push {
       name := displayName thmName
       type := typeFmt.pretty (width := 1000000)
+      exprCanonical := exprCanonical cinfo.type
       axioms := nameSetToSortedStrings axs
     }
+
+  for bfn in boundFns do
+    match env.find? bfn with
+    | none =>
+      violations := violations.push {
+        kind := "binding_not_found"
+        decl := bfn.toString
+        detail := s!"Bound Lean function '{bfn}' was not found in the audited environment."
+      }
+    | some binfo =>
+      let fnClosure := collectUserClosure env isStd [bfn]
+      let hasProvenModule := fnClosure.toList.any fun c =>
+        match getModuleForDecl env c with
+        | some m => provenModules.contains m
+        | none => false
+      if !hasProvenModule then
+        violations := violations.push {
+          kind := "unproven_binding"
+          decl := bfn.toString
+          detail := "Bound function (and its user callees) have no non-trivial theorem referencing definitions in their module(s); add a safety invariant theorem."
+        }
+      else
+        let directlyCovered :=
+          allTheoremCoveredConsts.contains bfn ||
+          match binfo with
+          | .defnInfo d => d.value.getUsedConstants.any (allTheoremCoveredConsts.contains ·)
+          | _ => false
+        if !directlyCovered then
+          warnings := warnings.push {
+            kind := "unreferenced_binding"
+            decl := bfn.toString
+            detail := "Bound function is not directly referenced by any theorem's type (only covered at the module level); consider adding a theorem about it."
+          }
 
   -- Metaprogramming in formal modules can tamper with compiled code (IR) in ways no
   -- declaration-level check can see; surface it.
@@ -484,10 +548,25 @@ def main (args : List String) : IO UInt32 := do
   let rawArgs := match args with
     | "--" :: rest => rest
     | rest => rest
-  if rawArgs.isEmpty then
-    IO.eprintln "Usage: lake env lean --run ldd-audit.lean -- <Module1> [Module2 ...]"
+  let mut modStrs : Array String := #[]
+  let mut fnStrs : Array String := #[]
+  let arr := rawArgs.toArray
+  let mut i := 0
+  while i < arr.size do
+    let a := arr[i]!
+    if a == "--bindings" && i + 1 < arr.size then
+      let parts := (arr[i + 1]!.splitOn ",").map (fun x => x.trimAscii.toString) |>.filter (fun x => !x.isEmpty)
+      for p in parts do
+        fnStrs := fnStrs.push p
+      i := i + 2
+    else
+      modStrs := modStrs.push a
+      i := i + 1
+  if modStrs.isEmpty then
+    IO.eprintln "Usage: lake env lean --run ldd-audit.lean -- [--bindings Fn1,Fn2] <Module1> [Module2 ...]"
     return 2
-  let modNames := rawArgs.toArray.map String.toName
+  let modNames := modStrs.map String.toName
+  let boundFns := fnStrs.map String.toName
   initSearchPath (← findSysroot)
   let imports := modNames.map (fun m => { module := m : Import })
   let env ← importModules imports {}
@@ -497,7 +576,7 @@ def main (args : List String) : IO UInt32 := do
     fileMap := default
   }
   let state : Core.State := { env := env }
-  let (report, _) ← (auditModules env stdMods modNames).toIO ctx state
+  let (report, _) ← (auditModules env stdMods modNames boundFns).toIO ctx state
   let report ← match ← kernelReplay env stdMods with
     | none => pure report
     | some err =>
