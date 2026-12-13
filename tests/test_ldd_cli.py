@@ -72,11 +72,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.7.1", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.7.2", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.7.1", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.7.2", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())

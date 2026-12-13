@@ -20,6 +20,7 @@ Write pure business-logic specs in Lean 4 first, get a human to sign off concret
 
 Use LDD **only** for a small, pure, discrete, high-consequence decision or state-machine core (billing, pricing, quotas, permissions, entitlements, routing/eligibility, counters, reconciliation). Skip Lean for UI, I/O, CRUD plumbing, formatting, floating-point math, or **async concurrency / distributed race conditions** (use host unit/property tests, or TLA+/Quint model checking for concurrency/interleavings).
 
+- **Mixed tickets (business rules + I/O/UI):** do not skip LDD — carve out only the pure decision core for Lean and keep I/O, DB, and UI in the imperative shell. Inspect existing caller/DB/API shapes first so Lean field names, units (`*Cents`, `*Ms`), and `Option` nullability match the real seam.
 - Supported auto-fuzz types: `Int`, `Nat`, `Bool`, `String`, `Option`, `List`, `Array`, `structure`, nullary `inductive` enums (Lean 4 core/`Std` only, no `Mathlib`).
 - Model discriminated unions / Elixir tagged tuples as a `structure` with a nullary `inductive` tag + `Option` payload fields (plus a theorem tying payload presence to the tag).
 - Run `ldd init` if `ldd.json` is missing.
@@ -46,6 +47,10 @@ Isolate pure logic in an I/O-free file (Functional Core / Imperative Shell), add
 { "bindings": [{ "lean": "MyApp.Policy.decide", "host": "src/policy.ts#decide" }] }
 ```
 Run `ldd verify` until green. It kernel-audits Lean and runs output-guided evolutionary fuzzing over 2,000+ boundary, shared-ID, and mutated inputs against both Lean and host. If it reports uncovered or thin (`<1%`) coverage on a narrow precondition — or catches a real host bug — add the counterexample to `"seedInputs": [...]` on that binding as a permanent regression seed.
+
+**Wire the imperative shell safely:**
+- Keep I/O/framework imports out of the bound core file; pass unit-safe types (e.g. branded `Cents`/`EpochMs` in TS, integer guards in Elixir) across the seam, and handle returned decision enums/actions with an exhaustive `switch` (`never` check) or `case` (no wildcard fallback) so callers cannot silently ignore an outcome.
+- Add 1 thin integration test per side effect at the caller seam (do not duplicate core rule tests), and use DB idempotency (`UNIQUE`) or optimistic locking (`WHERE version = ...`) when the shell mutates shared state.
 
 ## Step 4: Mutation Check & PR Summary (New Bindings)
 
