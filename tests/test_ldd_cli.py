@@ -72,11 +72,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.7.2", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.7.3", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.7.2", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.7.3", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -1218,6 +1218,130 @@ class TestLddPlugin(unittest.TestCase):
             res_verify = run_cmd([str(solo_ldd), "verify", "--cases", "50"], cwd=proj)
             self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
             self.assertIn("50/50 cases", res_verify.stdout)
+
+    def test_update_lock_preserves_unchanged_entries_and_supports_scoping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "scoped_lock_app"
+            mod_a = scaffold_formal(
+                proj,
+                "Scoped",
+                "ModA",
+                "namespace Scoped.ModA\n"
+                "def incA (x : Int) : Int := x + 1\n"
+                "theorem thm_a (x : Int) : incA x > x := by unfold incA; omega\n"
+                "end Scoped.ModA\n",
+            )
+            mod_b = proj / "formal" / "Scoped" / "ModB.lean"
+            mod_b.write_text(
+                "namespace Scoped.ModB\n"
+                "def decB (x : Int) : Int := x - 1\n"
+                "theorem thm_b (x : Int) : decB x < x := by unfold decB; omega\n"
+                "end Scoped.ModB\n",
+                encoding="utf-8",
+            )
+            write_ldd_json(proj, {"bindings": []})
+
+            # Legacy lockfile WITHOUT exprHash on either theorem
+            legacy_a = {
+                "name": "Scoped.ModA.thm_a",
+                "type": "∀ (x : Int), GT.gt (Scoped.ModA.incA x) x",
+                "axioms": ["propext"],
+            }
+            legacy_b = {
+                "name": "Scoped.ModB.thm_b",
+                "type": "∀ (x : Int), Int.instLTInt.lt (Scoped.ModB.decB x) x",
+                "axioms": ["propext"],
+            }
+            lock_path = proj / "formal" / "theorems.lock.json"
+            lock_path.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "modules": ["Scoped.ModA", "Scoped.ModB"],
+                        "theorems": [legacy_a, legacy_b],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 1. Change ONLY ModB.thm_b: verify fails and suggests the exact scoped command
+            mod_b.write_text(
+                "namespace Scoped.ModB\n"
+                "def decB (x : Int) : Int := x - 1\n"
+                "theorem thm_b (x : Int) : decB x ≤ x := by unfold decB; omega\n"
+                "end Scoped.ModB\n",
+                encoding="utf-8",
+            )
+            res_fail = run_cmd([str(LDD_BIN), "verify", "--cases", "50"], cwd=proj)
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertIn("ldd verify --update-lock Scoped.ModB.thm_b", res_fail.stderr)
+
+            # 2. Also change ModA.thm_a: scoped `--update-lock Scoped.ModB.thm_b` must refuse and NOT touch disk
+            mod_a.write_text(
+                "namespace Scoped.ModA\n"
+                "def incA (x : Int) : Int := x + 1\n"
+                "theorem thm_a (x : Int) : incA x ≥ x := by unfold incA; omega\n"
+                "end Scoped.ModA\n",
+                encoding="utf-8",
+            )
+            lock_before = lock_path.read_text(encoding="utf-8")
+            res_refused = run_cmd(
+                [str(LDD_BIN), "verify", "--cases", "50", "--update-lock", "Scoped.ModB.thm_b"],
+                cwd=proj,
+            )
+            self.assertNotEqual(res_refused.returncode, 0)
+            self.assertIn("Scoped.ModA.thm_a", res_refused.stderr)
+            self.assertIn("outside --update-lock scope", res_refused.stderr)
+            self.assertEqual(lock_path.read_text(encoding="utf-8"), lock_before)
+
+            # 3. Revert ModA; unknown target must fail cleanly without touching lockfile
+            mod_a.write_text(
+                "namespace Scoped.ModA\n"
+                "def incA (x : Int) : Int := x + 1\n"
+                "theorem thm_a (x : Int) : incA x > x := by unfold incA; omega\n"
+                "end Scoped.ModA\n",
+                encoding="utf-8",
+            )
+            res_typo = run_cmd(
+                [str(LDD_BIN), "verify", "--cases", "50", "--update-lock", "Scoped.DoesNotExist"],
+                cwd=proj,
+            )
+            self.assertNotEqual(res_typo.returncode, 0)
+            self.assertIn("matched no locked or current theorems", res_typo.stderr)
+            self.assertEqual(lock_path.read_text(encoding="utf-8"), lock_before)
+
+            # 4. Scoped `--update-lock Scoped.ModB.thm_b` updates ONLY thm_b and preserves legacy_a verbatim
+            res_scoped = run_cmd(
+                [str(LDD_BIN), "verify", "--cases", "50", "--update-lock", "Scoped.ModB.thm_b"],
+                cwd=proj,
+            )
+            self.assertEqual(res_scoped.returncode, 0, res_scoped.stderr + res_scoped.stdout)
+            self.assertIn("1 updated", res_scoped.stdout)
+            self.assertIn("1 unchanged preserved", res_scoped.stdout)
+            after_scoped = json.loads(lock_path.read_text(encoding="utf-8"))
+            by_name = {t["name"]: t for t in after_scoped["theorems"]}
+            self.assertEqual(by_name["Scoped.ModA.thm_a"], legacy_a)
+            self.assertNotIn("exprHash", by_name["Scoped.ModA.thm_a"])
+            self.assertIn("exprHash", by_name["Scoped.ModB.thm_b"])
+
+            # 5. Bare `--update-lock` also preserves unchanged legacy_a verbatim without backfilling exprHash
+            mod_b.write_text(
+                "namespace Scoped.ModB\n"
+                "def decB (x : Int) : Int := x - 2\n"
+                "theorem thm_b (x : Int) : decB x < x := by unfold decB; omega\n"
+                "end Scoped.ModB\n",
+                encoding="utf-8",
+            )
+            res_bare = run_cmd([str(LDD_BIN), "verify", "--cases", "50", "--update-lock"], cwd=proj)
+            self.assertEqual(res_bare.returncode, 0, res_bare.stderr + res_bare.stdout)
+            self.assertIn("1 updated", res_bare.stdout)
+            self.assertIn("1 unchanged preserved", res_bare.stdout)
+            after_bare = json.loads(lock_path.read_text(encoding="utf-8"))
+            by_name_bare = {t["name"]: t for t in after_bare["theorems"]}
+            self.assertEqual(by_name_bare["Scoped.ModA.thm_a"], legacy_a)
+            self.assertNotIn("exprHash", by_name_bare["Scoped.ModA.thm_a"])
 
 
 if __name__ == "__main__":

@@ -59,7 +59,7 @@ On a brand-new binding or first adoption, run `ldd verify --mutate --markdown` (
 ## Evidence Rules (never bypass)
 
 - Only a full `ldd verify` (default `--cases`, no `--skip-audit`, no `--case N`) counts as final evidence; `CI=true` enforces this and rejects `--skip-audit`, `--update-lock`, `--case`, and `--cases < 2000`.
-- `ldd verify` auto-creates and appends to `formal/theorems.lock.json` (with elaborated AST hashes). Never weaken, delete, or rename a locked theorem, and never run `ldd verify --update-lock`, without explicit user approval. Show the old and new theorem statements when asking.
+- `ldd verify` auto-creates and appends to `formal/theorems.lock.json` (with elaborated AST hashes). Never weaken, delete, or rename a locked theorem, and never run `ldd verify --update-lock <TheoremOrModule>`, without explicit user approval. Show the old and new theorem statements when asking, and always scope `--update-lock` to the approved theorem(s) only.
 - Never edit the Lean spec to make a host mismatch disappear unless the user has approved the rule change (re-run Step 2).
 
 ## Binding Options

@@ -590,25 +590,188 @@ def run_kernel_audit(
     return audit_res.returncode, report, audit_res.stderr
 
 
+def strip_private_suffix(thm_name: str) -> str:
+    return thm_name[:-10] if thm_name.endswith(" (private)") else thm_name
+
+
+def normalize_lock_targets(raw_targets: Optional[List[str]]) -> Optional[List[str]]:
+    if raw_targets is None:
+        return None
+    out: List[str] = []
+    for item in raw_targets:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+    return out
+
+
+def matches_lock_target(thm_name: str, targets: List[str]) -> bool:
+    base = strip_private_suffix(thm_name)
+    return any(thm_name == t or base == t or base.startswith(t + ".") for t in targets)
+
+
+def theorem_lock_diff(entry: Dict[str, Any], cur: Dict[str, Any]) -> Optional[str]:
+    name = entry.get("name", "")
+    old_type = entry.get("type")
+    old_hash = entry.get("exprHash")
+    if cur.get("type") != old_type:
+        return (
+            f"Locked theorem signature changed: {name}\n"
+            f"  expected: {old_type}\n"
+            f"  actual:   {cur.get('type')}"
+        )
+    if old_hash and cur.get("exprHash") and cur["exprHash"] != old_hash:
+        return (
+            f"Locked theorem elaborated expression changed: {name}\n"
+            f"  expected hash: {old_hash}\n"
+            f"  actual hash:   {cur['exprHash']}"
+        )
+    return None
+
+
 def check_or_update_lock(
-    cwd: Path, cfg: Dict[str, Any], report: Dict[str, Any], update_lock: bool, auto_create: bool = False
-) -> Tuple[bool, List[str], Optional[str]]:
+    cwd: Path,
+    cfg: Dict[str, Any],
+    report: Dict[str, Any],
+    update_targets: Optional[List[str]],
+    auto_create: bool = False,
+) -> Tuple[bool, List[str], Optional[str], List[str]]:
     lock_rel = cfg.get("lockFile", "formal/theorems.lock.json")
     lock_path = cwd / lock_rel
     current_theorems = report.get("theorems", [])
     current_by_name = {t["name"]: t for t in current_theorems}
 
-    if update_lock:
+    if update_targets is not None:
         if not report.get("ok"):
-            return False, ["Refusing to update theorem lockfile: kernel audit failed (fix violations first)."], None
-        lock_doc = {
-            "schemaVersion": 1,
-            "modules": report.get("modules", []),
-            "theorems": current_theorems,
-        }
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")
-        return True, [], "updated"
+            return (
+                False,
+                ["Refusing to update theorem lockfile: kernel audit failed (fix violations first)."],
+                None,
+                [],
+            )
+        if not lock_path.exists():
+            if update_targets:
+                missing_targets = [
+                    t for t in update_targets if not any(matches_lock_target(n, [t]) for n in current_by_name)
+                ]
+                if missing_targets:
+                    return (
+                        False,
+                        [f"--update-lock target '{t}' matched no current theorems." for t in missing_targets],
+                        None,
+                        [],
+                    )
+                selected = [t for t in current_theorems if matches_lock_target(t["name"], update_targets)]
+            else:
+                selected = current_theorems
+            lock_doc = {
+                "schemaVersion": 1,
+                "modules": report.get("modules", []),
+                "theorems": selected,
+            }
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")
+            return True, [], "created", []
+
+        try:
+            lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return False, [f"Invalid JSON in {lock_path}: {exc}"], None, []
+
+        existing_theorems = list(lock_doc.get("theorems", []))
+        locked_names = {e.get("name") for e in existing_theorems if e.get("name")}
+
+        if update_targets:
+            all_known = locked_names | set(current_by_name.keys())
+            missing_targets = [
+                t for t in update_targets if not any(matches_lock_target(n, [t]) for n in all_known)
+            ]
+            if missing_targets:
+                return (
+                    False,
+                    [
+                        f"--update-lock target '{t}' matched no locked or current theorems."
+                        for t in missing_targets
+                    ],
+                    None,
+                    [],
+                )
+            non_target_diffs: List[str] = []
+            non_target_names: List[str] = []
+            for entry in existing_theorems:
+                name = entry.get("name")
+                if not name or matches_lock_target(name, update_targets):
+                    continue
+                if name not in current_by_name:
+                    non_target_diffs.append(f"Locked theorem removed or renamed (outside --update-lock scope): {name}")
+                    non_target_names.append(strip_private_suffix(name))
+                    continue
+                diff = theorem_lock_diff(entry, current_by_name[name])
+                if diff:
+                    non_target_diffs.append(diff + " (outside --update-lock scope)")
+                    non_target_names.append(strip_private_suffix(name))
+            if non_target_diffs:
+                return False, non_target_diffs, None, non_target_names
+
+        updated_cnt = 0
+        added_cnt = 0
+        removed_cnt = 0
+        preserved_cnt = 0
+        merged_theorems: List[Dict[str, Any]] = []
+
+        for entry in existing_theorems:
+            name = entry.get("name")
+            if not name:
+                continue
+            in_scope = (not update_targets) or matches_lock_target(name, update_targets)
+            if not in_scope:
+                merged_theorems.append(entry)
+                preserved_cnt += 1
+            elif name not in current_by_name:
+                removed_cnt += 1
+            elif theorem_lock_diff(entry, current_by_name[name]) is None:
+                merged_theorems.append(entry)
+                preserved_cnt += 1
+            else:
+                merged_theorems.append(current_by_name[name])
+                updated_cnt += 1
+
+        for t in current_theorems:
+            name = t["name"]
+            if name not in locked_names and ((not update_targets) or matches_lock_target(name, update_targets)):
+                merged_theorems.append(t)
+                added_cnt += 1
+
+        merged_theorems.sort(key=lambda t: t.get("name", ""))
+        existing_mods = list(lock_doc.get("modules", []))
+        if update_targets:
+            active_mods = set(report.get("modules", []))
+            merged_mods_set = set(existing_mods) | {
+                m for m in active_mods if any(t.get("name", "").startswith(m + ".") for t in merged_theorems)
+            }
+            merged_mods = existing_mods if merged_mods_set == set(existing_mods) else sorted(merged_mods_set)
+        else:
+            merged_mods = (
+                existing_mods
+                if set(existing_mods) == set(report.get("modules", []))
+                else report.get("modules", [])
+            )
+
+        if updated_cnt or added_cnt or removed_cnt or merged_mods != existing_mods:
+            updated_doc = {
+                "schemaVersion": lock_doc.get("schemaVersion", 1),
+                "modules": merged_mods,
+                "theorems": merged_theorems,
+            }
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path.write_text(json.dumps(updated_doc, indent=2) + "\n", encoding="utf-8")
+
+        summary = (
+            f"updated ({updated_cnt} updated, {added_cnt} added, {removed_cnt} removed; "
+            f"{preserved_cnt} unchanged preserved)"
+        )
+        return True, [], summary, []
 
     if not lock_path.exists():
         if auto_create and report.get("ok") and not is_ci_env():
@@ -619,38 +782,32 @@ def check_or_update_lock(
             }
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")
-            return True, [], "created"
-        return True, [], None
+            return True, [], "created", []
+        return True, [], None, []
 
     try:
         lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        return False, [f"Invalid JSON in {lock_path}: {exc}"], None
+        return False, [f"Invalid JSON in {lock_path}: {exc}"], None, []
 
     diffs: List[str] = []
+    changed_names: List[str] = []
     locked_names: Set[str] = set()
     for entry in lock_doc.get("theorems", []):
         name = entry.get("name")
         if not name:
             continue
         locked_names.add(name)
-        old_type = entry.get("type")
-        old_hash = entry.get("exprHash")
         if name not in current_by_name:
             diffs.append(f"Locked theorem removed or renamed: {name}")
+            changed_names.append(strip_private_suffix(name))
             continue
-        cur = current_by_name[name]
-        if cur.get("type") != old_type:
-            diffs.append(
-                f"Locked theorem signature changed: {name}\n  expected: {old_type}\n  actual:   {cur.get('type')}"
-            )
-        elif old_hash and cur.get("exprHash") and cur["exprHash"] != old_hash:
-            diffs.append(
-                f"Locked theorem elaborated expression changed: {name}\n"
-                f"  expected hash: {old_hash}\n  actual hash:   {cur['exprHash']}"
-            )
+        diff = theorem_lock_diff(entry, current_by_name[name])
+        if diff:
+            diffs.append(diff)
+            changed_names.append(strip_private_suffix(name))
     if diffs:
-        return False, diffs, None
+        return False, diffs, None, changed_names
 
     if auto_create and report.get("ok") and not is_ci_env():
         new_thms = [t for t in current_theorems if t["name"] not in locked_names]
@@ -663,16 +820,16 @@ def check_or_update_lock(
                 "theorems": merged_thms,
             }
             lock_path.write_text(json.dumps(updated_doc, indent=2) + "\n", encoding="utf-8")
-            return True, [], f"appended {len(new_thms)}"
+            return True, [], f"appended {len(new_thms)}", []
 
-    return True, [], None
+    return True, [], None, []
 
 
 def run_audit_and_lock(
     cwd: Path,
     cfg: Dict[str, Any],
     lake_bin: str,
-    update_lock: bool = False,
+    update_lock: Optional[List[str]] = None,
     quiet: bool = False,
     extra_fns: Optional[List[str]] = None,
     audit_out: Optional[Dict[str, Any]] = None,
@@ -682,8 +839,9 @@ def run_audit_and_lock(
     if report is None:
         return fail(stderr)
 
-    lock_ok, lock_diffs, lock_action = check_or_update_lock(
-        cwd, cfg, report, update_lock=update_lock, auto_create=auto_create_lock
+    update_targets = normalize_lock_targets(update_lock)
+    lock_ok, lock_diffs, lock_action, changed_names = check_or_update_lock(
+        cwd, cfg, report, update_targets=update_targets, auto_create=auto_create_lock
     )
     overall_ok = bool(report.get("ok")) and lock_ok
 
@@ -709,9 +867,11 @@ def run_audit_and_lock(
                 "lockChecked": (cwd / lock_rel).exists(),
             }
         )
-    if lock_action == "updated":
+    if lock_action and lock_action.startswith("updated"):
         if not quiet:
-            print(f"Updated theorem lockfile: {lock_rel}")
+            detail = lock_action[len("updated"):].strip()
+            suffix = f" {detail}" if detail else ""
+            print(f"Updated theorem lockfile: {lock_rel}{suffix}")
     elif lock_action == "created":
         if not quiet:
             print(f"Created theorem lockfile: {lock_rel}")
@@ -719,11 +879,19 @@ def run_audit_and_lock(
         if not quiet:
             n_added = lock_action.split(" ", 1)[1]
             print(f"Appended {n_added} new theorem(s) to theorem lockfile: {lock_rel}")
-    elif update_lock:
+    elif update_targets is not None:
+        print("Theorem lockfile update refused:", file=sys.stderr)
         for d in lock_diffs:
             print(f"  {d}", file=sys.stderr)
     elif not lock_ok:
-        print("Theorem lockfile check: FAIL (use `ldd verify --update-lock` if change is intentional)", file=sys.stderr)
+        if changed_names:
+            scoped_cmd = "ldd verify --update-lock " + " ".join(changed_names)
+            print(f"Theorem lockfile check: FAIL (if intentional, run: {scoped_cmd})", file=sys.stderr)
+        else:
+            print(
+                "Theorem lockfile check: FAIL (use `ldd verify --update-lock <TheoremOrModule>` if change is intentional)",
+                file=sys.stderr,
+            )
         for d in lock_diffs:
             print(f"  {d}", file=sys.stderr)
     elif not quiet and (cwd / lock_rel).exists():
@@ -1522,7 +1690,7 @@ def cmd_sample(args: argparse.Namespace) -> int:
 
     if not args.skip_audit:
         audit_rc = run_audit_and_lock(
-            cwd, cfg, lake_bin, update_lock=False, quiet=args.json, extra_fns=target_fns
+            cwd, cfg, lake_bin, update_lock=None, quiet=args.json, extra_fns=target_fns
         )
         if audit_rc != 0:
             return audit_rc
@@ -2557,7 +2725,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if is_ci_env():
         if args.skip_audit:
             return fail("`--skip-audit` is forbidden when CI is set.")
-        if args.update_lock:
+        if args.update_lock is not None:
             return fail("`--update-lock` is forbidden when CI is set.")
         if args.case is not None:
             return fail("`--case` single-case replay is forbidden when CI is set.")
@@ -2580,7 +2748,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             cwd,
             cfg,
             lake_bin,
-            update_lock=args.update_lock,
+            update_lock=normalize_lock_targets(args.update_lock),
             quiet=False,
             audit_out=audit_info,
             auto_create_lock=True,
@@ -2607,7 +2775,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     bindings = cfg.get("bindings") or []
     if not bindings:
-        if args.update_lock:
+        if args.update_lock is not None:
             return 0
         return fail("No bindings configured in ldd.json.")
 
@@ -2664,7 +2832,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--mutate", action="store_true", help="Run automated host-code mutation check")
     p_verify.add_argument("--max-mutants", type=positive_int, default=12)
     p_verify.add_argument("--strict-mutate", action="store_true", help="Fail if any mutant survives")
-    p_verify.add_argument("--update-lock", action="store_true", help="Create or update formal/theorems.lock.json")
+    p_verify.add_argument(
+        "--update-lock",
+        nargs="*",
+        default=None,
+        metavar="TARGET",
+        help="Update formal/theorems.lock.json (optionally scoped to specific theorem or module names); unchanged entries are preserved verbatim",
+    )
     p_verify.add_argument("--skip-audit", action="store_true")
     p_verify.add_argument(
         "--markdown",

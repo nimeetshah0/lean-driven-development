@@ -45,7 +45,7 @@ You write **only** three things: a pure Lean spec (`formal/<Namespace>/<Flow>.le
 
 Agent guardrails (skill + `rules/AGENTS.md`):
 - `--skip-audit`, `--case N` replays, and lowered `--cases` never count as final evidence.
-- Theorems are never weakened or deleted, and `--update-lock` is never run, without explicit user approval.
+- Theorems are never weakened or deleted, and `--update-lock <TheoremOrModule>` is never run, without explicit user approval (`--update-lock` preserves all unchanged entries verbatim and rejects changes outside its target scope).
 
 ## Requirements
 
