@@ -5,4 +5,5 @@
 - Never introduce `sorry`, `admit`, `native_decide`, custom `axiom`s, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `unsafe`, `partial`, or `opaque` definitions in verified Lean specifications, including on `private` declarations.
 - Never weaken, delete, or rename an existing safety theorem, and never run `ldd verify --update-lock <TheoremOrModule>`, without explicit user approval.
 - Running `ldd sample` is not sign-off: show the user the plain-English scenario walkthrough and wait for their explicit approval before writing or changing host code.
+- If a product decision changes mid-ticket, update the Lean spec and re-sample before updating host code — never patch a changed rule in the wiring around a verified core.
 - Before concluding work on verified modules, run a full `ldd verify` (and `ldd verify --mutate` on new bindings). Results from `--skip-audit`, `--case N`, or lowered `--cases` are never final evidence.

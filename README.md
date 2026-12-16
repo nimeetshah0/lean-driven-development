@@ -37,8 +37,8 @@ You write **only** three things: a pure Lean spec (`formal/<Namespace>/<Flow>.le
 
 1. **Triage & Clarify (`SKILL.md`):** Decide if Lean is justified, then clarify boundaries, precedence, and invariants.
 2. **Pure Lean Spec & Non-Engineer Walkthrough (`ldd sample`):** Runs `lake build` + kernel audit (`ldd-audit.lean` checks axioms, `@[implemented_by]`, `@[extern]`, `unsafe`, `partial`/`opaque`), then evaluates boundary and custom `--input` scenarios through compiled Lean. The agent turns the results into a plain-English walkthrough and **waits for explicit human approval** before any host code is written.
-3. **Output-Guided Auto-Fuzzing (`ldd verify`):** Audits Lean (including per-binding theorem coverage and auto-created/appended `formal/theorems.lock.json` with elaborated AST hashing), reflects parameter/return types plus integer and string literal constants (`ldd-reflect.lean`), generates a temporary Lean runner, and runs output-guided evolutionary fuzzing with per-case shared value pools across 2,000+ inputs, against both Lean and your host function. Hosts: TypeScript via `node`, Elixir via `mix run --no-start`, or any language via `hostCommand`. Emits uncovered/thin-coverage warnings, suggests promoting caught counterexamples into `"seedInputs"`, supports `--markdown` for a copy-pasteable PR verification summary, and enforces full verification when `CI=true`.
-4. **Automated Mutation Check (`ldd verify --mutate`):** Mutates the bound host source and checks that the fuzz corpus kills each mutant (`--strict-mutate` fails on any survivor). File handling depends on the host:
+3. **Output-Guided Auto-Fuzzing (`ldd verify`):** Audits Lean (including per-binding theorem coverage and auto-created/appended `formal/theorems.lock.json` with elaborated AST hashing), reflects parameter/return types plus integer and string literal constants (`ldd-reflect.lean`), generates a temporary Lean runner, and runs output-guided evolutionary fuzzing with per-case shared value pools across 2,000+ inputs, against both Lean and your host function. Hosts: TypeScript via `node`, Elixir via `mix run --no-start`, or any language via `hostCommand`. Emits uncovered/thin-coverage warnings, flags unbound exports in bound files and external call sites for seam review, suggests promoting caught counterexamples into `"seedInputs"`, supports `--markdown` for a copy-pasteable PR verification summary, and enforces full verification when `CI=true`.
+4. **Automated Mutation Check (`ldd verify --mutate`):** Mutates the bound host functions (and their same-file callees) and checks that the fuzz corpus kills each mutant (`--strict-mutate` fails on any survivor). File handling depends on the host:
    - **TypeScript:** each mutant is a short-lived `.ldd_mutant_*` copy written next to the original (so relative imports resolve) and deleted right after. The original file is never modified.
    - **Elixir:** mutants are compiled from a temp file in the system temp directory. The original file is never modified.
    - **`hostCommand`:** the binding's `"source"` file is edited in place for each mutant. It is restored after every mutant and on `SIGINT`/`SIGTERM`, but commit or stash first and stop file watchers on that file.
@@ -119,6 +119,10 @@ Not required, but adding [`lean-lsp-mcp`](https://github.com/oOo0oOo/lean-lsp-mc
 /path/to/plugin/bin/ldd init                     # or: ldd init --example typescript|elixir
 /path/to/plugin/bin/ldd sample --fn MyApp.Mod.fn
 /path/to/plugin/bin/ldd verify --mutate --markdown
+
+# Out-of-repo mode (keeps repo clean when ldd.json / formal/ cannot be committed):
+/path/to/plugin/bin/ldd init --config /tmp/ldd-ticket/ldd.json
+LDD_CONFIG=/tmp/ldd-ticket/ldd.json /path/to/plugin/bin/ldd verify --mutate
 ```
 
 ## License

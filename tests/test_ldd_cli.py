@@ -72,11 +72,11 @@ class TestLddPlugin(unittest.TestCase):
             self.assertIsInstance(data, dict)
             self.assertNotIn("hooks", data)
             if "version" in data:
-                self.assertEqual(data["version"], "0.7.3", f"{path} version mismatch")
+                self.assertEqual(data["version"], "0.8.0", f"{path} version mismatch")
             if "plugins" in data:
                 for p in data["plugins"]:
                     if "version" in p:
-                        self.assertEqual(p["version"], "0.7.3", f"{path} plugin version mismatch")
+                        self.assertEqual(p["version"], "0.8.0", f"{path} plugin version mismatch")
 
         self.assertFalse((REPO_ROOT / "hooks.json").exists())
         self.assertFalse((REPO_ROOT / "hooks").exists())
@@ -1342,6 +1342,120 @@ class TestLddPlugin(unittest.TestCase):
             by_name_bare = {t["name"]: t for t in after_bare["theorems"]}
             self.assertEqual(by_name_bare["Scoped.ModA.thm_a"], legacy_a)
             self.assertNotIn("exprHash", by_name_bare["Scoped.ModA.thm_a"])
+
+    def test_out_of_repo_config_and_formal_dir_leaves_repo_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "clean_repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "discount_policy.ts").write_text(
+                (SKILL_SCRIPTS / "templates" / "ExampleHost.ts").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            ext_dir = Path(tmp) / "external_ldd"
+            ext_cfg = ext_dir / "ldd.json"
+
+            res_init = run_cmd(
+                [str(LDD_BIN), "init", "--config", str(ext_cfg), "--project-name", "ExtApp"],
+                cwd=repo,
+            )
+            self.assertEqual(res_init.returncode, 0, res_init.stderr + res_init.stdout)
+            self.assertTrue(ext_cfg.exists())
+            self.assertEqual([p.name for p in repo.iterdir()], ["src"])
+            cfg_data = json.loads(ext_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(Path(cfg_data["formalDir"]).resolve(), (ext_dir / "formal").resolve())
+
+            spec_src = (SKILL_SCRIPTS / "templates" / "ExampleSpec.lean").read_text(encoding="utf-8").replace(
+                "__PROJECT_NAMESPACE__", "ExtApp"
+            )
+            spec_path = ext_dir / "formal" / "ExtApp" / "DiscountPolicy.lean"
+            spec_path.parent.mkdir(parents=True, exist_ok=True)
+            spec_path.write_text(spec_src, encoding="utf-8")
+
+            res_sample = run_cmd(
+                [
+                    str(LDD_BIN),
+                    "sample",
+                    "--config",
+                    str(ext_cfg),
+                    "--fn",
+                    "ExtApp.DiscountPolicy.evaluateDiscount",
+                    "--json",
+                    "--count",
+                    "3",
+                ],
+                cwd=repo,
+            )
+            self.assertEqual(res_sample.returncode, 0, res_sample.stderr + res_sample.stdout)
+            self.assertEqual(len(json.loads(res_sample.stdout)), 3)
+
+            cfg_data["bindings"] = [
+                {
+                    "lean": "ExtApp.DiscountPolicy.evaluateDiscount",
+                    "host": "src/discount_policy.ts#evaluateDiscount",
+                }
+            ]
+            ext_cfg.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+
+            res_verify = run_cmd(
+                [str(LDD_BIN), "verify", "--cases", "50", "--mutate"],
+                cwd=repo,
+                extra_env={"LDD_CONFIG": str(ext_cfg)},
+            )
+            self.assertEqual(res_verify.returncode, 0, res_verify.stderr + res_verify.stdout)
+            self.assertIn("50/50 cases", res_verify.stdout)
+            self.assertTrue((ext_dir / "formal" / "theorems.lock.json").exists())
+            self.assertFalse((repo / "formal").exists())
+            self.assertFalse((repo / "ldd.json").exists())
+            self.assertEqual([p.name for p in repo.iterdir()], ["src"])
+
+    def test_mutate_scopes_to_bound_fns_and_reports_unbound_exports_and_call_sites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "seam_app"
+            scaffold_formal(
+                proj,
+                "Seam",
+                "Rates",
+                "namespace Seam.Rates\n"
+                "def rateToStore (x : Int) : Int := (if x < 0 then 0 else x + 1) * 10\n"
+                "theorem rateToStore_nonneg (x : Int) : 0 ≤ rateToStore x := by\n"
+                "  unfold rateToStore; split <;> omega\n"
+                "end Seam.Rates\n",
+            )
+            (proj / "src").mkdir(parents=True)
+            (proj / "src" / "rates.ts").write_text(
+                "function clampRate(x: number): number {\n"
+                "  return x < 0 ? 0 : x + 1;\n"
+                "}\n\n"
+                "export function rateToStore(x: number): number {\n"
+                "  return clampRate(x) * 10;\n"
+                "}\n\n"
+                "export function rateThousandths(x: number): number {\n"
+                "  return x * 1000 + 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "checkout.ts").write_text(
+                "import { rateToStore } from './rates.ts';\n\n"
+                "export function saveRate(rawRate: number): number {\n"
+                "  return rateToStore(rawRate);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            write_ldd_json(
+                proj,
+                {"bindings": [{"lean": "Seam.Rates.rateToStore", "host": "src/rates.ts#rateToStore"}]},
+            )
+
+            res = run_cmd(
+                [str(LDD_BIN), "verify", "--cases", "100", "--mutate", "--strict-mutate", "--markdown"],
+                cwd=proj,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("0 survived", res.stdout)
+            self.assertIn("[NOTE] Unbound export(s) in src/rates.ts: rateThousandths", res.stdout)
+            self.assertIn("[SEAM] Call sites of `rateToStore`: src/checkout.ts:4", res.stdout)
+            self.assertIn("#### Seam & Call-Site Audit", res.stdout)
+            self.assertIn("- Call sites of `rateToStore`: `src/checkout.ts:4`", res.stdout)
 
 
 if __name__ == "__main__":

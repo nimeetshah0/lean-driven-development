@@ -298,8 +298,37 @@ def detect_lean_toolchain() -> str:
     return "leanprover/lean4:v4.36.0"
 
 
-def load_config(cwd: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    cfg_path = cwd / "ldd.json"
+def resolve_config_path(cwd: Path, config_arg: Optional[str] = None) -> Path:
+    raw = config_arg or os.environ.get("LDD_CONFIG") or "ldd.json"
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else (cwd / p)
+
+
+def resolve_formal_dir(cwd: Path, cfg: Dict[str, Any]) -> Path:
+    raw = cfg.get("formalDir", "formal")
+    p = Path(str(raw)).expanduser()
+    return p if p.is_absolute() else (cwd / p)
+
+
+def display_path(p: Path, cwd: Path) -> str:
+    try:
+        return str(p.relative_to(cwd))
+    except ValueError:
+        return str(p)
+
+
+def resolve_lock_path(cwd: Path, cfg: Dict[str, Any]) -> Tuple[Path, str]:
+    if cfg.get("lockFile"):
+        raw = str(cfg["lockFile"])
+        p = Path(raw).expanduser()
+        lock_path = p if p.is_absolute() else (cwd / p)
+        return lock_path, raw
+    lock_path = resolve_formal_dir(cwd, cfg) / "theorems.lock.json"
+    return lock_path, display_path(lock_path, cwd)
+
+
+def load_config(cwd: Path, config_arg: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    cfg_path = resolve_config_path(cwd, config_arg)
     if not cfg_path.exists():
         return None, f"Missing {cfg_path}. Run `ldd init` first."
     try:
@@ -363,7 +392,7 @@ def check_toolchain_sync(cwd: Path, cfg: Dict[str, Any]) -> Tuple[bool, str]:
         return True, "toolchainSync disabled"
     explicit_enabled = isinstance(sync_cfg, dict) and sync_cfg.get("enabled") is True
     tv_rel = sync_cfg.get("toolVersions", ".tool-versions") if isinstance(sync_cfg, dict) else ".tool-versions"
-    formal_dir = cwd / cfg.get("formalDir", "formal")
+    formal_dir = resolve_formal_dir(cwd, cfg)
     tc_path = formal_dir / "lean-toolchain"
     tv_path = cwd / tv_rel
 
@@ -420,7 +449,7 @@ def resolve_audit_modules(cwd: Path, cfg: Dict[str, Any], extra_fns: Optional[Li
             if mod not in mods:
                 mods.append(str(mod))
     else:
-        for mod in discover_lean_modules(cwd / cfg.get("formalDir", "formal")):
+        for mod in discover_lean_modules(resolve_formal_dir(cwd, cfg)):
             if mod not in mods:
                 mods.append(mod)
     fn_names = [b.get("lean", "") for b in (cfg.get("bindings") or [])] + list(extra_fns or [])
@@ -434,8 +463,18 @@ def resolve_audit_modules(cwd: Path, cfg: Dict[str, Any], extra_fns: Optional[Li
 
 def cmd_init(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    formal_rel = args.formal_dir or "formal"
-    formal_dir = cwd / formal_rel
+    cfg_path = resolve_config_path(cwd, getattr(args, "config", None))
+    is_external_cfg = cfg_path.resolve() != (cwd / "ldd.json").resolve()
+    if args.formal_dir:
+        formal_rel = args.formal_dir
+        fp = Path(formal_rel).expanduser()
+        formal_dir = fp if fp.is_absolute() else (cwd / fp)
+    elif cfg_path.resolve().parent != cwd.resolve():
+        formal_dir = cfg_path.parent / "formal"
+        formal_rel = str(formal_dir)
+    else:
+        formal_rel = "formal"
+        formal_dir = cwd / "formal"
     existing_mods = discover_lean_modules(formal_dir)
 
     if args.project_name:
@@ -478,7 +517,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             }
         ]
         planned: List[Tuple[Path, str]] = [
-            (cwd / "ldd.json", json.dumps(ldd_cfg, indent=2) + "\n"),
+            (cfg_path, json.dumps(ldd_cfg, indent=2) + "\n"),
             (formal_dir / ".gitignore", formal_gitignore),
             (formal_dir / "lean-toolchain", toolchain + "\n"),
             (formal_dir / "lakefile.toml", lakefile_toml),
@@ -494,16 +533,17 @@ def cmd_init(args: argparse.Namespace) -> int:
                 )
         for path, content in planned:
             write_file_safe(path, content, force=args.force)
+        cfg_flag = f" --config {display_path(cfg_path, cwd)}" if is_external_cfg else ""
         print(f"Initialized LDD example ({lang}, namespace={ns}, toolchain={toolchain}).")
         print("Next steps:")
-        print("  1. Eyeball Lean outputs:  ldd sample")
-        print("  2. Run auto-fuzz verify:  ldd verify --mutate")
+        print(f"  1. Eyeball Lean outputs:  ldd sample{cfg_flag}")
+        print(f"  2. Run auto-fuzz verify:  ldd verify{cfg_flag} --mutate")
         print(LEAN_LSP_HINT)
         return 0
 
     ldd_cfg["bindings"] = []
     plumbing: List[Tuple[Path, str]] = [
-        (cwd / "ldd.json", json.dumps(ldd_cfg, indent=2) + "\n"),
+        (cfg_path, json.dumps(ldd_cfg, indent=2) + "\n"),
         (formal_dir / ".gitignore", formal_gitignore),
         (formal_dir / "lean-toolchain", toolchain + "\n"),
         (formal_dir / "lakefile.toml", lakefile_toml),
@@ -516,13 +556,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     for path, content in to_write:
         write_file_safe(path, content, force=True)
 
-    created_names = ", ".join(str(p.relative_to(cwd)) for p, _ in to_write)
+    created_names = ", ".join(display_path(p, cwd) for p, _ in to_write)
+    cfg_flag = f" --config {display_path(cfg_path, cwd)}" if is_external_cfg else ""
+    cfg_label = display_path(cfg_path, cwd)
     print(f"Initialized LDD ({created_names}; namespace={ns}, toolchain={toolchain}).")
     if existing_mods:
         print(f"Detected existing Lean modules: {', '.join(existing_mods)}")
     print("Next steps:")
-    print(f"  1. Write spec in {formal_rel}/{ns}/<Module>.lean, then run: ldd sample --fn {ns}.<Module>.<fn>")
-    print("  2. Implement pure host code, add binding to ldd.json, and run: ldd verify --mutate")
+    print(f"  1. Write spec in {formal_rel}/{ns}/<Module>.lean, then run: ldd sample{cfg_flag} --fn {ns}.<Module>.<fn>")
+    print(f"  2. Implement pure host code, add binding to {cfg_label}, and run: ldd verify{cfg_flag} --mutate")
     print(LEAN_LSP_HINT)
     return 0
 
@@ -545,7 +587,7 @@ def run_lake_build(formal_dir: Path, lake_bin: str) -> Tuple[int, str]:
 def run_kernel_audit(
     cwd: Path, cfg: Dict[str, Any], lake_bin: str, extra_fns: Optional[List[str]] = None
 ) -> Tuple[int, Optional[Dict[str, Any]], str]:
-    formal_dir = cwd / cfg.get("formalDir", "formal")
+    formal_dir = resolve_formal_dir(cwd, cfg)
     modules = resolve_audit_modules(cwd, cfg, extra_fns=extra_fns)
     if not modules:
         return 1, None, "No Lean modules found under formalDir or bindings in ldd.json."
@@ -637,8 +679,7 @@ def check_or_update_lock(
     update_targets: Optional[List[str]],
     auto_create: bool = False,
 ) -> Tuple[bool, List[str], Optional[str], List[str]]:
-    lock_rel = cfg.get("lockFile", "formal/theorems.lock.json")
-    lock_path = cwd / lock_rel
+    lock_path, lock_rel = resolve_lock_path(cwd, cfg)
     current_theorems = report.get("theorems", [])
     current_by_name = {t["name"]: t for t in current_theorems}
 
@@ -857,14 +898,14 @@ def run_audit_and_lock(
     for v in report.get("violations", []):
         print(f"  [VIOLATION:{v['kind']}] {v['decl']}: {v['detail']}", file=sys.stderr)
 
-    lock_rel = cfg.get("lockFile", "formal/theorems.lock.json")
+    lock_path, lock_rel = resolve_lock_path(cwd, cfg)
     if audit_out is not None:
         audit_out.update(
             {
                 "modules": report.get("modules", []),
                 "theoremCount": report.get("theoremCount", 0),
                 "warnings": len(report.get("warnings", [])),
-                "lockChecked": (cwd / lock_rel).exists(),
+                "lockChecked": lock_path.exists(),
             }
         )
     if lock_action and lock_action.startswith("updated"):
@@ -894,7 +935,7 @@ def run_audit_and_lock(
             )
         for d in lock_diffs:
             print(f"  {d}", file=sys.stderr)
-    elif not quiet and (cwd / lock_rel).exists():
+    elif not quiet and lock_path.exists():
         print(f"Theorem lockfile check: PASS ({lock_rel})")
 
     return 0 if overall_ok else 1
@@ -903,7 +944,7 @@ def run_audit_and_lock(
 def reflect_bindings(
     cwd: Path, cfg: Dict[str, Any], lake_bin: str, fns_override: Optional[List[str]] = None
 ) -> Tuple[Optional[Dict[str, Any]], str]:
-    formal_dir = cwd / cfg.get("formalDir", "formal")
+    formal_dir = resolve_formal_dir(cwd, cfg)
     fns = list(fns_override) if fns_override is not None else [b["lean"] for b in (cfg.get("bindings") or []) if b.get("lean")]
     fns = list(dict.fromkeys(fns))
     modules = resolve_audit_modules(cwd, cfg, extra_fns=fns)
@@ -1650,7 +1691,7 @@ def find_coverage_warnings(ret_schema: Dict[str, Any], results: List[Any]) -> Tu
 
 
 def compute_formal_spec_hash(cwd: Path, cfg: Dict[str, Any]) -> str:
-    formal_dir = cwd / cfg.get("formalDir", "formal")
+    formal_dir = resolve_formal_dir(cwd, cfg)
     h = hashlib.sha256()
     if formal_dir.exists():
         for lean_file in sorted(formal_dir.rglob("*.lean")):
@@ -1664,14 +1705,15 @@ def compute_formal_spec_hash(cwd: Path, cfg: Dict[str, Any]) -> str:
     return h.hexdigest()[:16]
 
 
-def sample_state_path(cwd: Path) -> Path:
-    repo_key = hashlib.sha256(str(cwd.resolve()).encode("utf-8")).hexdigest()[:16]
+def sample_state_path(cwd: Path, cfg: Optional[Dict[str, Any]] = None) -> Path:
+    formal_dir = resolve_formal_dir(cwd, cfg or {}).resolve()
+    repo_key = hashlib.sha256(f"{cwd.resolve()}|{formal_dir}".encode("utf-8")).hexdigest()[:16]
     return Path(tempfile.gettempdir()) / f"ldd_sample_state_{repo_key}.json"
 
 
 def cmd_sample(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    cfg, err = load_config(cwd)
+    cfg, err = load_config(cwd, getattr(args, "config", None))
     if err or cfg is None:
         return fail(err or "Failed to load ldd.json")
 
@@ -1679,7 +1721,7 @@ def cmd_sample(args: argparse.Namespace) -> int:
     if not sync_ok:
         return fail(f"Toolchain sync failed: {sync_msg}")
 
-    formal_dir = cwd / cfg.get("formalDir", "formal")
+    formal_dir = resolve_formal_dir(cwd, cfg)
     lake_bin = resolve_lake_binary(formal_dir)
     if not lake_bin:
         return fail("`ldd sample` requires Lean 4 `lake`.")
@@ -1766,7 +1808,7 @@ def cmd_sample(args: argparse.Namespace) -> int:
         if runner_path.exists():
             runner_path.unlink()
 
-    sample_state_path(cwd).write_text(
+    sample_state_path(cwd, cfg).write_text(
         json.dumps({"formalHash": compute_formal_spec_hash(cwd, cfg)}) + "\n",
         encoding="utf-8",
     )
@@ -2025,41 +2067,119 @@ MUTATION_RULES: List[Tuple[str, re.Pattern[str], str]] = [
 ]
 
 
-def bound_fn_line_set(source: str, fn_names: Set[str]) -> Set[int]:
+def extract_function_blocks(source: str, suffix: str) -> Tuple[Dict[str, Set[int]], Set[str]]:
+    """Map top-level JS/TS or Elixir function names to their line numbers and return exported names."""
     lines = source.splitlines()
-    prioritized: Set[int] = set()
+    fn_to_lines: Dict[str, Set[int]] = {}
+    exported: Set[str] = set()
+    n = len(lines)
+
+    if suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs"}:
+        fn_def_pat = re.compile(
+            r"^(export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\b"
+        )
+        arrow_def_pat = re.compile(
+            r"^(export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*"
+            r"(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)"
+        )
+        top_decl_pat = re.compile(
+            r"^(?:export\s+|(?:async\s+)?function\s+|const\s+|let\s+|var\s+|type\s+|interface\s+|class\s+)"
+        )
+        starts: List[Tuple[int, str, bool]] = []
+        for idx, line in enumerate(lines, start=1):
+            m = fn_def_pat.match(line) or arrow_def_pat.match(line)
+            if m:
+                is_exp = bool(m.group(1))
+                name = m.group(2)
+                starts.append((idx, name, is_exp))
+                if is_exp:
+                    exported.add(name)
+        for s_idx, (start_line, name, _) in enumerate(starts):
+            next_start = starts[s_idx + 1][0] if s_idx + 1 < len(starts) else n + 1
+            end_line = min(next_start, start_line + 200)
+            block: Set[int] = set()
+            for ln in range(start_line, end_line):
+                if ln > start_line and top_decl_pat.match(lines[ln - 1]):
+                    break
+                block.add(ln)
+            fn_to_lines.setdefault(name, set()).update(block)
+        return fn_to_lines, exported
+
+    if suffix in {".ex", ".exs"}:
+        ex_def_pat = re.compile(r"^(\s*)(def|defp)\s+([a-zA-Z0-9_!?]+)")
+        i = 0
+        while i < n:
+            m = ex_def_pat.match(lines[i])
+            if not m:
+                i += 1
+                continue
+            indent, kw, name = m.group(1), m.group(2), m.group(3)
+            if kw == "def" and not name.startswith("__"):
+                exported.add(name)
+            start_line = i + 1
+            block = {start_line}
+            if ", do:" not in lines[i]:
+                end_pat = re.compile(r"^" + re.escape(indent) + r"end\b")
+                same_def_pat = re.compile(r"^" + re.escape(indent) + r"(?:def|defp)\s+")
+                j = i + 1
+                limit = min(n, i + 200)
+                while j < limit:
+                    if same_def_pat.match(lines[j]):
+                        break
+                    block.add(j + 1)
+                    if end_pat.match(lines[j]):
+                        j += 1
+                        break
+                    j += 1
+                i = j
+            else:
+                i += 1
+            fn_to_lines.setdefault(name, set()).update(block)
+        return fn_to_lines, exported
+
+    return fn_to_lines, exported
+
+
+def bound_fn_line_set(source: str, suffix: str, fn_names: Set[str]) -> Tuple[Set[int], Set[str]]:
+    """Return (lines belonging to bound functions + transitive same-file callees, reachable fn names)."""
     if not fn_names:
-        return prioritized
-    fn_pats = [
-        re.compile(r"\b(?:function|const|let|var|def|defp)\s+" + re.escape(fn) + r"\b")
-        for fn in fn_names
-    ]
-    in_target = False
-    remaining = 0
-    for idx, line in enumerate(lines, start=1):
-        if any(p.search(line) for p in fn_pats):
-            in_target = True
-            remaining = 200
-        elif in_target and re.match(r"^(?:export\s+(?:const|function|async\s+function)|def\s+|defp\s+)", line):
-            in_target = False
-        if in_target:
-            prioritized.add(idx)
-            remaining -= 1
-            if remaining <= 0:
-                in_target = False
-    return prioritized
+        return set(), set()
+    fn_to_lines, _ = extract_function_blocks(source, suffix)
+    reachable = set(fn_names) & set(fn_to_lines.keys())
+    if not reachable:
+        return set(), set()
+    lines = source.splitlines()
+    other_pats = {
+        name: re.compile(r"\b" + re.escape(name) + r"\b")
+        for name in fn_to_lines
+    }
+    changed = True
+    while changed:
+        changed = False
+        for cur in list(reachable):
+            cur_text = "\n".join(lines[ln - 1] for ln in sorted(fn_to_lines[cur]) if 1 <= ln <= len(lines))
+            for cand, pat in other_pats.items():
+                if cand not in reachable and pat.search(cur_text):
+                    reachable.add(cand)
+                    changed = True
+    scoped: Set[int] = set()
+    for name in reachable:
+        scoped.update(fn_to_lines[name])
+    return scoped, reachable
 
 
 def generate_mutants(source: str, suffix: str, fn_names: Set[str], max_mutants: int) -> List[Dict[str, Any]]:
     spans = extract_executable_spans(source, suffix)
-    prioritized_lines = bound_fn_line_set(source, fn_names)
+    scoped_lines, _ = bound_fn_line_set(source, suffix, fn_names)
     lines = source.splitlines()
 
     by_cat: Dict[str, List[Dict[str, Any]]] = {"equality": [], "relational": [], "boolean": [], "arithmetic": []}
     seen_offsets: Set[Tuple[int, str]] = set()
 
     for line_no, span_start, span_end, span_text in spans:
-        is_prio = 0 if line_no in prioritized_lines else 1
+        if scoped_lines and line_no not in scoped_lines:
+            continue
+        is_prio = 0
         line_snippet = lines[line_no - 1].strip() if 0 <= line_no - 1 < len(lines) else span_text.strip()
         for cat, pat, repl in MUTATION_RULES:
             for m in pat.finditer(span_text):
@@ -2408,11 +2528,135 @@ def _run_mutation_check(
     return 0
 
 
+def extract_host_fn_name(host_spec: str) -> Optional[str]:
+    h = str(host_spec or "").strip()
+    if not h:
+        return None
+    if "#" in h:
+        return h.rsplit("#", 1)[1]
+    if "/" in h:
+        return h.rsplit("/", 1)[0].rsplit(".", 1)[-1]
+    return h
+
+
+SEAM_SKIP_DIRS: Set[str] = {
+    ".git",
+    "node_modules",
+    ".lake",
+    "_build",
+    "deps",
+    "dist",
+    "build",
+    ".next",
+    ".plasmo",
+    "coverage",
+    "formal",
+    "__pycache__",
+    ".venv",
+    ".turbo",
+}
+
+
+def is_test_source_path(rel_path: str) -> bool:
+    norm = "/" + rel_path.replace("\\", "/").lower()
+    return (
+        "/test/" in norm
+        or "/tests/" in norm
+        or "/__tests__/" in norm
+        or ".test." in norm
+        or ".spec." in norm
+        or norm.endswith("_test.exs")
+        or ".stories." in norm
+    )
+
+
+def collect_seam_report(cwd: Path, cfg: Dict[str, Any], lang: str) -> Dict[str, Any]:
+    """Identify unbound exports in bound files and external call sites of bound host functions."""
+    if lang not in {"typescript", "elixir"}:
+        return {"unboundExports": {}, "callSites": {}}
+
+    bindings_cfg = cfg.get("bindings") or []
+    file_to_fns: Dict[Path, Set[str]] = {}
+    bound_fn_names: Set[str] = set()
+    for b in bindings_cfg:
+        fn_name = extract_host_fn_name(b.get("host", ""))
+        if fn_name:
+            bound_fn_names.add(fn_name)
+        src_path = locate_host_source(cwd, b, lang)
+        if src_path is not None and fn_name:
+            file_to_fns.setdefault(src_path, set()).add(fn_name)
+
+    unbound_exports: Dict[str, List[str]] = {}
+    for src_path, fn_names in sorted(file_to_fns.items(), key=lambda kv: str(kv[0])):
+        try:
+            src_text = src_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        _, exported_fns = extract_function_blocks(src_text, src_path.suffix)
+        _, reachable = bound_fn_line_set(src_text, src_path.suffix, fn_names)
+        unbound = sorted(exported_fns - reachable)
+        if unbound:
+            unbound_exports[display_path(src_path, cwd)] = unbound
+
+    scan_fns = sorted(fn for fn in bound_fn_names if len(fn) >= 3)
+    call_sites: Dict[str, List[str]] = {fn: [] for fn in scan_fns}
+    if scan_fns:
+        exts = {".ts", ".tsx", ".js", ".jsx", ".mjs"} if lang == "typescript" else {".ex", ".exs"}
+        skip_line_pat = re.compile(r"^\s*(?://|#|/\*|\*|import\s|export\s+\{|alias\s)")
+        fn_call_pats: Dict[str, re.Pattern[str]] = {}
+        for fn in scan_fns:
+            if lang == "elixir":
+                fn_call_pats[fn] = re.compile(
+                    r"(?:(?<![.\w])" + re.escape(fn) + r"\s*\(|\." + re.escape(fn) + r"\s*\(|\|>\s*(?:[\w.]+\.)?" + re.escape(fn) + r"\b)"
+                )
+            else:
+                fn_call_pats[fn] = re.compile(r"(?:(?<![.\w])" + re.escape(fn) + r"\s*\(|\." + re.escape(fn) + r"\s*\()")
+
+        bound_resolved = {p.resolve() for p in file_to_fns}
+        scanned = 0
+        for root, dirnames, filenames in os.walk(cwd):
+            dirnames[:] = sorted(d for d in dirnames if d not in SEAM_SKIP_DIRS)
+            for fname in sorted(filenames):
+                if scanned >= 2000:
+                    break
+                if fname.startswith(".ldd_mutant_"):
+                    continue
+                fpath = Path(root) / fname
+                if fpath.suffix not in exts:
+                    continue
+                if fpath.resolve() in bound_resolved:
+                    continue
+                rel = display_path(fpath, cwd)
+                if is_test_source_path(rel):
+                    continue
+                scanned += 1
+                try:
+                    if fpath.stat().st_size > 512 * 1024:
+                        continue
+                    lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                for line_no, line in enumerate(lines, start=1):
+                    if skip_line_pat.match(line):
+                        continue
+                    for fn, pat in fn_call_pats.items():
+                        if pat.search(line):
+                            loc = f"{rel}:{line_no}"
+                            if loc not in call_sites[fn]:
+                                call_sites[fn].append(loc)
+            if scanned >= 2000:
+                break
+
+    filtered_sites = {fn: sites for fn, sites in call_sites.items() if sites}
+    return {"unboundExports": unbound_exports, "callSites": filtered_sites}
+
+
 def format_pr_markdown(
     audit_info: Optional[Dict[str, Any]],
     fn_summaries: List[Dict[str, Any]],
     mut_info: Optional[Dict[str, Any]],
     args: argparse.Namespace,
+    seam_report: Optional[Dict[str, Any]] = None,
 ) -> str:
     lines: List[str] = ["### LDD Verification Summary", ""]
     if getattr(args, "skip_audit", False) or not audit_info:
@@ -2440,6 +2684,21 @@ def format_pr_markdown(
     for s in fn_summaries:
         cov_txt = "; ".join(s["coverage"]) if s["coverage"] else "—"
         lines.append(f"| `{s['lean']}` → `{s['host']}` | {s['cases']} | {s['buckets']} | {cov_txt} |")
+
+    if seam_report:
+        unbound = seam_report.get("unboundExports") or {}
+        sites = seam_report.get("callSites") or {}
+        if unbound or sites:
+            lines.extend(["", "#### Seam & Call-Site Audit", ""])
+            for rel_file, exports in unbound.items():
+                exp_str = ", ".join(f"`{e}`" for e in exports)
+                lines.append(f"- Unbound export(s) in `{rel_file}`: {exp_str}")
+            for fn_name, locs in sites.items():
+                preview = ", ".join(f"`{loc}`" for loc in locs[:5])
+                if len(locs) > 5:
+                    preview += f" (+{len(locs) - 5} more)"
+                lines.append(f"- Call sites of `{fn_name}`: {preview}")
+
     return "\n".join(lines)
 
 
@@ -2450,7 +2709,7 @@ def run_auto_fuzz_verify(
     args: argparse.Namespace,
     audit_info: Optional[Dict[str, Any]] = None,
 ) -> int:
-    formal_dir = cwd / cfg.get("formalDir", "formal")
+    formal_dir = resolve_formal_dir(cwd, cfg)
     reflection, r_err = reflect_bindings(cwd, cfg, lake_bin)
     if reflection is None:
         return fail(r_err)
@@ -2699,9 +2958,26 @@ def run_auto_fuzz_verify(
             if mut_rc != 0:
                 return mut_rc
 
+        seam_report: Optional[Dict[str, Any]] = None
+        if args.case is None:
+            seam_report = collect_seam_report(cwd, cfg, lang)
+            for rel_file, exports in seam_report.get("unboundExports", {}).items():
+                print(
+                    f"[NOTE] Unbound export(s) in {rel_file}: {', '.join(exports)} — "
+                    "confirm no pure parsing/scaling/rule logic on the data path was left unbound."
+                )
+            for fn_name, sites in seam_report.get("callSites", {}).items():
+                preview = ", ".join(sites[:5])
+                if len(sites) > 5:
+                    preview += f" (+{len(sites) - 5} more)"
+                print(
+                    f"[SEAM] Call sites of `{fn_name}`: {preview} — "
+                    "verify argument units/semantics and caller tests."
+                )
+
         if getattr(args, "markdown", False):
             print("")
-            print(format_pr_markdown(audit_info, fn_summaries, mut_info, args))
+            print(format_pr_markdown(audit_info, fn_summaries, mut_info, args, seam_report=seam_report))
 
         return 0
     finally:
@@ -2718,7 +2994,7 @@ def run_auto_fuzz_verify(
 
 def cmd_verify(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    cfg, err = load_config(cwd)
+    cfg, err = load_config(cwd, getattr(args, "config", None))
     if err or cfg is None:
         return fail(err or "Failed to load ldd.json")
 
@@ -2736,7 +3012,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if not sync_ok:
         return fail(f"Toolchain sync failed: {sync_msg}")
 
-    formal_dir = cwd / cfg.get("formalDir", "formal")
+    formal_dir = resolve_formal_dir(cwd, cfg)
     lake_bin = resolve_lake_binary(formal_dir)
     if not lake_bin:
         return fail("`ldd verify` requires Lean 4 `lake`.")
@@ -2756,7 +3032,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if audit_rc != 0:
             return audit_rc
 
-    state_file = sample_state_path(cwd)
+    state_file = sample_state_path(cwd, cfg)
     if not state_file.exists():
         if not os.environ.get("CI"):
             print(
@@ -2807,13 +3083,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Idempotently initialize Lean 4 + LDD config (or --example)")
+    p_init.add_argument("--config", default=None, help="Path to ldd.json (default: ./ldd.json or $LDD_CONFIG)")
     p_init.add_argument("--project-name", default=None)
-    p_init.add_argument("--formal-dir", default="formal")
+    p_init.add_argument("--formal-dir", default=None)
     p_init.add_argument("--example", choices=["typescript", "elixir"], default=None)
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=cmd_init)
 
     p_sample = sub.add_parser("sample", help="Kernel-audit and evaluate Lean spec on boundary or --input scenarios")
+    p_sample.add_argument("--config", default=None, help="Path to ldd.json (default: ./ldd.json or $LDD_CONFIG)")
     p_sample.add_argument("--count", type=positive_int, default=8)
     p_sample.add_argument("--seed", type=int, default=20261211)
     p_sample.add_argument("--fn", default=None, help="Lean function to sample (e.g. MyApp.Policy.decide)")
@@ -2826,6 +3104,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sample.set_defaults(func=cmd_sample)
 
     p_verify = sub.add_parser("verify", help="Run kernel audit, type-driven differential auto-fuzzing, and optional --mutate")
+    p_verify.add_argument("--config", default=None, help="Path to ldd.json (default: ./ldd.json or $LDD_CONFIG)")
     p_verify.add_argument("--cases", type=positive_int, default=2000)
     p_verify.add_argument("--seed", type=int, default=20261211)
     p_verify.add_argument("--case", type=int, default=None)
